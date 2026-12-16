@@ -55,6 +55,10 @@ struct Qwen4StepStats {
     int user_engram_hits = 0;
     int user_engram_tries = 0;
     double user_engram_io_ms = 0.0;
+    double sum_engram_alpha = 0.0;
+    int engram_alpha_cnt = 0;
+    int engram_pruned_cold = 0;
+    int engram_pruned_hot = 0;
 };
 
 struct Qwen4LayerRefs {
@@ -176,6 +180,15 @@ struct Qwen4MoeRuntime {
     UserEngramBuilder *active_ingest_builder = nullptr;
     int ingest_skip_prefix = 0;
     bool ingest_stop_after_ple = false;
+
+    // Hybrid #2 (NAEE + CASE): Engram-Gated MoE Expert Pruning (0 MiB RAM, opt-in via --engram-prune)
+    bool  engram_prune = false;
+    float engram_prune_alpha = 0.025f;
+    float engram_prune_cold_ratio = 0.45f;
+    float engram_prune_hot_ratio  = 0.25f;
+    int   engram_prune_min_k = 4;
+    std::vector<float> ep_alpha_samples;
+    std::vector<float> ep_w7_ratio_samples;
 
     bool enable_user_engram(const std::string &path, float max_gate = 0.30f, std::string *err_out = nullptr) {
         user_engram_io.max_gate = std::clamp(max_gate, 0.0f, 0.30f);
@@ -977,6 +990,7 @@ struct Qwen4MoeRuntime {
 
         constexpr float DN_Q_SCALE = 1.0f / 11.3137085f;
         constexpr float GQA_SCALE  = 1.0f / 16.0f;
+        float cur_engram_alpha = 0.0f;
 
         for (int l = 0; l < N_LAYERS; ++l) {
             auto &L = layers[static_cast<std::size_t>(l)];
@@ -998,7 +1012,10 @@ struct Qwen4MoeRuntime {
                     L.ple_norm_key.data(), L.ple_norm_query.data(), L.ple_norm_conv.data(),
                     L.ple_conv1d.data(), ple_conv_state.data(),
                     D_MODEL, HC_MULT, static_cast<int>(ple_cfg.conv_kernel), static_cast<int>(ple_cfg.ngram_size),
-                    rms_eps, num_threads);
+                    rms_eps, num_threads, &cur_engram_alpha);
+                st.sum_engram_alpha += static_cast<double>(cur_engram_alpha);
+                st.engram_alpha_cnt += 1;
+                if (engram_prune && ep_alpha_samples.size() < 4096) ep_alpha_samples.push_back(cur_engram_alpha);
                 st.ple_ms += (now_ms() - tp0);
             }
 
@@ -1279,7 +1296,18 @@ struct Qwen4MoeRuntime {
             for (int e = 0; e < N_EXPERTS; ++e) top8[e] = {rlog[e] / rsum, e};
             std::partial_sort(top8, top8 + TOP_K, top8 + N_EXPERTS, [](const auto &a, const auto &b) { return a.first > b.first; });
             int top_e[TOP_K]; float top_w[TOP_K];
-            const int k_act = select_moe_top_p(top8, top_e, top_w, calib_counts == nullptr && mode == Qwen4RunMode::SSD_CACHE);
+            int k_act = select_moe_top_p(top8, top_e, top_w, calib_counts == nullptr && mode == Qwen4RunMode::SSD_CACHE);
+            if (engram_prune && calib_counts == nullptr && mode == Qwen4RunMode::SSD_CACHE &&
+                l >= 3 && l < N_LAYERS - 3) {
+                if (k_act >= TOP_K && top_w[0] > 1e-12f && ep_w7_ratio_samples.size() < 32768) {
+                    ep_w7_ratio_samples.push_back(top_w[TOP_K - 1] / top_w[0]);
+                }
+                k_act = apply_engram_gated_pruning(
+                    top_e, top_w, k_act, L.exp_to_slot.data(), L.slot_pinned.data(),
+                    cur_engram_alpha, engram_prune_alpha,
+                    engram_prune_cold_ratio, engram_prune_hot_ratio, engram_prune_min_k,
+                    &st.engram_pruned_cold, &st.engram_pruned_hot);
+            }
             st.active_experts += k_act;
             if (calib_counts) {
                 for (int k = 0; k < k_act; ++k) (*calib_counts)[l][top_e[k]]++;
@@ -1606,6 +1634,7 @@ struct Qwen4MoeRuntime {
 
         constexpr float DN_Q_SCALE = 1.0f / 11.3137085f;
         constexpr float GQA_SCALE  = 1.0f / 16.0f;
+        float b_engram_alpha[MAX_VB]{};
 
         for (int l = 0; l < N_LAYERS; ++l) {
             auto &L = layers[static_cast<std::size_t>(l)];
@@ -1652,7 +1681,10 @@ struct Qwen4MoeRuntime {
                         L.ple_norm_key.data(), L.ple_norm_query.data(), L.ple_norm_conv.data(),
                         L.ple_conv1d.data(), ple_conv_state.data(),
                         D_MODEL, HC_MULT, static_cast<int>(ple_cfg.conv_kernel), static_cast<int>(ple_cfg.ngram_size),
-                        rms_eps, num_threads);
+                        rms_eps, num_threads, &b_engram_alpha[b]);
+                    st.sum_engram_alpha += static_cast<double>(b_engram_alpha[b]);
+                    st.engram_alpha_cnt += 1;
+                    if (engram_prune && ep_alpha_samples.size() < 4096) ep_alpha_samples.push_back(b_engram_alpha[b]);
                     if (b < save_snaps) {
                         std::memcpy(ple_conv_state_snap[b].data(), ple_conv_state.data(), ple_conv_state.size() * sizeof(float));
                     }
@@ -2055,7 +2087,17 @@ struct Qwen4MoeRuntime {
                 for (int e = 0; e < N_EXPERTS; ++e) top8[e] = {rlog[b][e] / rsum, e};
                 std::partial_sort(top8, top8 + TOP_K, top8 + N_EXPERTS, [](const auto &a, const auto &c) { return a.first > c.first; });
                 int top_e[TOP_K]; float top_w[TOP_K];
-                const int k_act = select_moe_top_p(top8, top_e, top_w, true);
+                int k_act = select_moe_top_p(top8, top_e, top_w, true);
+                if (engram_prune && l >= 3 && l < N_LAYERS - 3) {
+                    if (k_act >= TOP_K && top_w[0] > 1e-12f && ep_w7_ratio_samples.size() < 32768) {
+                        ep_w7_ratio_samples.push_back(top_w[TOP_K - 1] / top_w[0]);
+                    }
+                    k_act = apply_engram_gated_pruning(
+                        top_e, top_w, k_act, L.exp_to_slot.data(), L.slot_pinned.data(),
+                        b_engram_alpha[b], engram_prune_alpha,
+                        engram_prune_cold_ratio, engram_prune_hot_ratio, engram_prune_min_k,
+                        &st.engram_pruned_cold, &st.engram_pruned_hot);
+                }
                 st.active_experts += k_act;
                 for (int k = 0; k < k_act; ++k) {
                     const int eid = top_e[k];

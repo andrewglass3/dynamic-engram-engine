@@ -1,3 +1,4 @@
+#include "qwen4_kernels.hpp"
 #include "qwen4_suffix_spec.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
@@ -380,8 +381,49 @@ int main() {
     // Unrelated C++ query still injects 0 chunks even with session_notes active
     const auto r_cpp_after = lib_restarted.route_query(q_cpp, {}, dec, 3, 280, 1024, 4.5, 280);
     assert(r_cpp_after.doc_idx == -1 && r_cpp_after.inj.num_chunks == 0);
-    std::printf("[10/10] AUTO hybrid fusion (session_notes + stiga_3256p, global IDF) OK: found 20 Nm, 0.15 mm & F7RTC (%d chunks)\n",
+    std::printf("[10/11] AUTO hybrid fusion (session_notes + stiga_3256p, global IDF) OK: found 20 Nm, 0.15 mm & F7RTC (%d chunks)\n",
                 r_fuse.inj.num_chunks);
+
+    // 11) Hybrid #2 (NAEE + CASE): Engram-Gated MoE Expert Pruning unit verification (0 B RAM)
+    {
+        std::array<int16_t, 256> e2s{};
+        e2s.fill(-1);
+        std::array<uint8_t, 256> pinned{};
+        // Experts 0..4 are hot in RAM (slot 0..4), with expert 4 pinned in Hot-32 core; experts 5,6 are cold NVMe; expert 7 hot unpinned
+        e2s[0] = 0; e2s[1] = 1; e2s[2] = 2; e2s[3] = 3; e2s[4] = 4; e2s[7] = 7;
+        pinned[4] = 1; // Hot-32 pinned core -> must NEVER be pruned even if weight ratio < hot_thresh!
+
+        // Case A: High Engram confidence alpha_t = 0.80 >= 0.55
+        int te_hi[8]   = {0, 1, 2, 3, 4, 5, 6, 7};
+        float tw_hi[8] = {0.30f, 0.22f, 0.16f, 0.10f, 0.05f, 0.09f, 0.04f, 0.04f};
+        float orig_sum = 0.0f;
+        for (float w : tw_hi) orig_sum += w;
+        int pc = 0, ph = 0;
+        const int k_hi = apply_engram_gated_pruning(te_hi, tw_hi, 8, e2s.data(), pinned.data(),
+                                                    0.80f, 0.55f, 0.45f, 0.25f, 4, &pc, &ph);
+        // Expected: e=0..3 kept (min_k=4), e=4 kept (Hot-32 pinned!), e=5 cold (0.09/0.30=0.30 < 0.45 -> pruned),
+        // e=6 cold (0.04/0.30=0.13 < 0.45 -> pruned), e=7 hot unpinned (0.04/0.30=0.13 < 0.25 -> pruned) => k_hi=5!
+        assert(k_hi == 5 && pc == 2 && ph == 1);
+        float new_sum = 0.0f;
+        bool has_pinned_4 = false;
+        for (int k = 0; k < k_hi; ++k) {
+            new_sum += tw_hi[k];
+            if (te_hi[k] == 4) has_pinned_4 = true;
+        }
+        assert(has_pinned_4);
+        assert(std::fabs(new_sum - orig_sum) < 1e-5f);
+
+        // Case B: Low Engram confidence alpha_t = 0.30 < 0.55 -> 0 hot pruned, only very weak cold (<0.20*w0) pruned!
+        int te_lo[8]   = {0, 1, 2, 3, 4, 5, 6, 7};
+        float tw_lo[8] = {0.30f, 0.22f, 0.16f, 0.10f, 0.05f, 0.09f, 0.04f, 0.04f};
+        int pc2 = 0, ph2 = 0;
+        const int k_lo = apply_engram_gated_pruning(te_lo, tw_lo, 8, e2s.data(), pinned.data(),
+                                                    0.30f, 0.55f, 0.45f, 0.25f, 4, &pc2, &ph2);
+        // e=5 cold (0.30 >= 0.20 -> kept!), e=6 cold (0.13 < 0.20 -> pruned!), e=7 hot (kept!) => k_lo=7!
+        assert(k_lo == 7 && pc2 == 1 && ph2 == 0);
+        std::printf("[11/11] Hybrid #2 Engram-Gated Pruning OK: high-alpha k=%d/8 (c-%d/h-%d, Hot32 kept) | low-alpha k=%d/8 (c-%d/h-%d)\n",
+                    k_hi, pc, ph, k_lo, pc2, ph2);
+    }
 
     std::filesystem::remove(delta_path, ec);
     std::filesystem::remove_all(lib_dir, ec);

@@ -758,7 +758,8 @@ inline void qwen4_ple_forward_token(
     const float *w_norm_conv,      // [hc * n_embd]
     const float *w_conv1d,         // [hc_dim * conv_kernel]
     float *conv_state,             // [hc_dim * hist] updated in place
-    int n_embd, int hc, int conv_kernel, int dilation, float eps, int num_threads) {
+    int n_embd, int hc, int conv_kernel, int dilation, float eps, int num_threads,
+    float *out_alpha_mean = nullptr) {
     const int hc_dim = hc * n_embd;
     const int hist = (conv_kernel - 1) * dilation;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(n_embd));
@@ -771,6 +772,7 @@ inline void qwen4_ple_forward_token(
 
     std::vector<float> gated(static_cast<std::size_t>(hc_dim));
     std::vector<float> normed(static_cast<std::size_t>(hc_dim));
+    float alpha_sum = 0.0f;
     for (int c = 0; c < hc; ++c) {
         q4_rms_norm_vec(key.data() + c * n_embd, w_norm_key + c * n_embd, key.data() + c * n_embd, n_embd, eps);
         q4_rms_norm_vec(res_hc + c * n_embd, w_norm_query + c * n_embd, query.data() + c * n_embd, n_embd, eps);
@@ -780,9 +782,11 @@ inline void qwen4_ple_forward_token(
         const float mag = std::sqrt(std::max(std::fabs(s), 1e-6f));
         const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
         const float g = q4_sigmoid(sgn * mag);
+        alpha_sum += g;
         for (int d = 0; d < n_embd; ++d) gated[c * n_embd + d] = value[d] * g;
         q4_rms_norm_vec(gated.data() + c * n_embd, w_norm_conv + c * n_embd, normed.data() + c * n_embd, n_embd, eps);
     }
+    if (out_alpha_mean) *out_alpha_mean = alpha_sum / static_cast<float>(std::max(1, hc));
 
     // Dilated depthwise causal conv1d + SiLU + residual injection
     //   out[ch] = sum_{k=0..K-1} w[ch, k] * x[ch, t - (K - 1 - k) * dilation]
@@ -801,6 +805,73 @@ inline void qwen4_ple_forward_token(
         }
         res_hc[static_cast<std::size_t>(ch)] += gated[static_cast<std::size_t>(ch)] + q4_silu(acc);
     }
+}
+
+// ============================================================================
+// 4b. Hybrid #2 (NAEE + CASE): Engram-Gated MoE Expert Pruning (0 B RAM!)
+//     Couples secondary/cold expert pruning to Layer 1 Engram scalar gate alpha_t
+//     and the pinned Hot-32 core mask. Preserves exact weight mass via renormalization.
+// ============================================================================
+inline int apply_engram_gated_pruning(
+    int *top_e, float *top_w, int k_in,
+    const int16_t *exp_to_slot, const uint8_t *slot_pinned,
+    float alpha_t, float alpha_thresh,
+    float cold_ratio_thresh, float hot_ratio_thresh,
+    int min_k,
+    int *pruned_cold_out = nullptr, int *pruned_hot_out = nullptr) noexcept {
+    if (k_in <= min_k || k_in <= 1 || !top_e || !top_w || !exp_to_slot) return k_in;
+    const float w0 = top_w[0];
+    if (w0 <= 1e-12f) return k_in;
+
+    const bool high_alpha = (alpha_t >= alpha_thresh);
+    const float eff_cold_thr = high_alpha ? cold_ratio_thresh : std::min(cold_ratio_thresh, 0.20f);
+    const float eff_hot_thr  = high_alpha ? hot_ratio_thresh  : 0.0f;
+
+    float orig_sum = 0.0f;
+    for (int k = 0; k < k_in; ++k) orig_sum += top_w[k];
+
+    int keep_e[16]{};
+    float keep_w[16]{};
+    int k_out = 0;
+    int p_cold = 0, p_hot = 0;
+
+    for (int k = 0; k < k_in; ++k) {
+        const int eid = top_e[k];
+        const float w = top_w[k];
+        const int slot = exp_to_slot[eid];
+        const bool is_cold = (slot < 0);
+        const bool is_pinned = (!is_cold && slot_pinned && slot_pinned[slot] != 0);
+
+        bool drop = false;
+        if (k >= min_k && !is_pinned) {
+            const float ratio = w / w0;
+            if (is_cold && ratio < eff_cold_thr) {
+                drop = true;
+                ++p_cold;
+            } else if (!is_cold && eff_hot_thr > 0.0f && ratio < eff_hot_thr) {
+                drop = true;
+                ++p_hot;
+            }
+        }
+        if (!drop) {
+            keep_e[k_out] = eid;
+            keep_w[k_out] = w;
+            ++k_out;
+        }
+    }
+
+    if (k_out == k_in) return k_in;
+
+    float new_sum = 0.0f;
+    for (int k = 0; k < k_out; ++k) new_sum += keep_w[k];
+    const float renorm = (new_sum > 1e-12f) ? (orig_sum / new_sum) : 1.0f;
+    for (int k = 0; k < k_out; ++k) {
+        top_e[k] = keep_e[k];
+        top_w[k] = keep_w[k] * renorm;
+    }
+    if (pruned_cold_out) *pruned_cold_out += p_cold;
+    if (pruned_hot_out)  *pruned_hot_out  += p_hot;
+    return k_out;
 }
 
 // ============================================================================

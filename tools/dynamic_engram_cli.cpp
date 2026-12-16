@@ -262,6 +262,7 @@ int main(int argc, char **argv) {
             "  --system <text>       Custom system prompt\n"
             "  --no-think            Append <think></think> to skip reasoning tokens\n"
             "  --think-budget <N>    Max reasoning tokens inside <think> before forcing </think> (default: 512 in --chat, 0=unlimited)\n"
+            "  --ue-think-budget <N> Tighter <think> budget when UE-ctx is injected (default: 48, 0=use --think-budget)\n"
             "  --mtp / --no-mtp      Enable/disable built-in MTP blk.40 B=2/B=3 lossless speculation (default: ON in cache mode)\n"
             "  --mtp-conf <F>        Confidence gate p_draft >= F for B=2 verify (default: 0.55; 0 disables gate)\n"
             "  --mtp-k2-conf <F>     Confidence gate p_draft1 >= F to chain K=2 (B=3 verify, default: 0.90; 0/--no-mtp-k2 off)\n"
@@ -273,6 +274,10 @@ int main(int argc, char **argv) {
             "  --moe-top-p <F>       Dynamic Top-P MoE expert routing mass (default: 1.00 = exact Top-8; experimental <1.0)\n"
             "  --moe-min-k <N>       Minimum routed experts per layer for Dynamic Top-P (default: 4)\n"
             "  --moe-spec-budget <N> Wave 9B MoE-Spec max unique experts/layer in B>=4 verify (default: 16, b=0 exact 8/8; 0=off)\n"
+            "  --engram-prune        Hybrid #2 (NAEE+CASE): Engram-gated MoE pruning (0 MiB RAM, protects Hot-32 & edge layers)\n"
+            "  --engram-prune-alpha <F> Layer 1 Engram gate alpha_t threshold for aggressive pruning (default: 0.55)\n"
+            "  --engram-prune-cold <F>  Cold NVMe expert weight ratio threshold vs top-1 (default: 0.45)\n"
+            "  --engram-prune-hot <F>   Unpinned hot RAM expert weight ratio threshold vs top-1 (default: 0.25)\n"
             "  --no-suffix           Disable Wave 9A zero-RAM suffix N-gram speculative lookup\n"
             "  --no-fr-spec          Disable Wave 9.2 FR-Spec compact draft lm_head sieve for blk.40 MTP\n"
             "  --dflash2 <path>      Wave 10: Enable DFlash2 Q4_0 block-diffusion drafter (.n100df2, disables blk.40 MTP)\n"
@@ -329,12 +334,14 @@ int main(int argc, char **argv) {
     bool build_cache = false, native_mode = false, chat_mode = false, json_chat = false, no_think = false;
     bool use_mtp = true, use_mtp_k2 = true, use_batch_prefill = true, use_igpu = true, use_igpu_decode = false;
     bool use_q4_hc = true, probe_teal = false, profile_dense = false, use_suffix_spec = true, use_fr_spec_draft = true;
+    bool engram_prune = false;
+    float engram_prune_alpha = 0.025f, engram_prune_cold = 0.45f, engram_prune_hot = 0.25f;
     float moe_top_p = 1.00f;
     int moe_min_k = 4, moe_spec_budget = 16;
     int mtp_pos_off = 0, mtp_cap_exps = 256;
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
-    int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0;
+    int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
     for (int i = 2; i < argc; ++i) {
@@ -347,6 +354,7 @@ int main(int argc, char **argv) {
         else if (a == "--json-chat")                      { json_chat = true; chat_mode = true; }
         else if (a == "--no-think")                       no_think = true;
         else if (a == "--think-budget" && i + 1 < argc)   { think_budget = std::atoi(argv[++i]); think_budget_set = true; }
+        else if (a == "--ue-think-budget" && i + 1 < argc) { ue_think_budget = std::clamp(std::atoi(argv[++i]), 0, 4096); }
         else if (a == "--mtp")                            use_mtp = true;
         else if (a == "--no-mtp")                         use_mtp = false;
         else if (a == "--mtp-pos-off" && i + 1 < argc)    mtp_pos_off = std::atoi(argv[++i]);
@@ -361,6 +369,10 @@ int main(int argc, char **argv) {
         else if (a == "--moe-top-p" && i + 1 < argc)      moe_top_p = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--moe-min-k" && i + 1 < argc)      moe_min_k = std::atoi(argv[++i]);
         else if (a == "--moe-spec-budget" && i + 1 < argc) moe_spec_budget = std::atoi(argv[++i]);
+        else if (a == "--engram-prune")                    engram_prune = true;
+        else if (a == "--engram-prune-alpha" && i + 1 < argc) engram_prune_alpha = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 1.0f);
+        else if (a == "--engram-prune-cold" && i + 1 < argc)  engram_prune_cold  = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 0.95f);
+        else if (a == "--engram-prune-hot" && i + 1 < argc)   engram_prune_hot   = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 0.95f);
         else if (a == "--no-suffix")                      use_suffix_spec = false;
         else if (a == "--no-fr-spec")                     use_fr_spec_draft = false;
         else if (a == "--dflash2" && i + 1 < argc)        { dflash2_path = argv[++i]; use_mtp = false; }
@@ -447,6 +459,11 @@ int main(int argc, char **argv) {
     rt.moe_top_p = moe_top_p;
     rt.moe_min_k = moe_min_k;
     rt.moe_spec_budget = moe_spec_budget;
+    rt.engram_prune = engram_prune;
+    rt.engram_prune_alpha = engram_prune_alpha;
+    rt.engram_prune_cold_ratio = engram_prune_cold;
+    rt.engram_prune_hot_ratio = engram_prune_hot;
+    rt.engram_prune_min_k = moe_min_k;
     rt.probe_teal = probe_teal;
     rt.profile_dense = profile_dense;
     const std::string hot_profile_path = default_hot_profile_path();
@@ -751,6 +768,8 @@ int main(int argc, char **argv) {
         int tot_hits = 0, tot_cold = 0, tot_active_exp = 0, tot_trunk_toks = 0;
         int tot_ue_hits = 0, tot_ue_tries = 0;
         double sum_ue_io_ms = 0.0;
+        double sum_ep_alpha = 0.0;
+        int tot_ep_alpha_cnt = 0, tot_ep_cold = 0, tot_ep_hot = 0;
         int mtp_accepts = 0, mtp_tries = 0, mtp_skipped = 0;
         int mtp_k2_accepts = 0, mtp_k2_tries = 0;
         int suf_accepts = 0, suf_tries = 0;
@@ -815,11 +834,14 @@ int main(int argc, char **argv) {
 
         int32_t next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
         int gen = 0;
+        const int eff_think_budget = (last_ue_inj.num_chunks > 0 && ue_think_budget > 0)
+                                         ? (think_budget > 0 ? std::min(think_budget, ue_think_budget) : ue_think_budget)
+                                         : think_budget;
 
         if (!mtp_active && !dflash2_active) {
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
-                if (think_budget > 0 && in_think && think_tok_cnt >= think_budget && think_end_id >= 0 && next_tok != think_end_id) {
+                if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0 && next_tok != think_end_id) {
                     next_tok = think_end_id;
                 }
                 emit_piece(next_tok);
@@ -834,6 +856,8 @@ int main(int argc, char **argv) {
                 tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                 tot_active_exp += st.active_experts; tot_trunk_toks += 1;
                 tot_ue_hits += st.user_engram_hits; tot_ue_tries += st.user_engram_tries; sum_ue_io_ms += st.user_engram_io_ms;
+                sum_ep_alpha += st.sum_engram_alpha; tot_ep_alpha_cnt += st.engram_alpha_cnt;
+                tot_ep_cold += st.engram_pruned_cold; tot_ep_hot += st.engram_pruned_hot;
                 next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
             }
         } else {
@@ -907,7 +931,7 @@ int main(int argc, char **argv) {
 
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
-                if (think_budget > 0 && in_think && think_tok_cnt >= think_budget && think_end_id >= 0 && next_tok != think_end_id) {
+                if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0 && next_tok != think_end_id) {
                     next_tok = think_end_id;
                 }
                 emit_piece(next_tok);
@@ -1096,6 +1120,8 @@ int main(int argc, char **argv) {
                 tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                 tot_active_exp += st.active_experts; tot_trunk_toks += B_verify;
                 tot_ue_hits += st.user_engram_hits; tot_ue_tries += st.user_engram_tries; sum_ue_io_ms += st.user_engram_io_ms;
+                sum_ep_alpha += st.sum_engram_alpha; tot_ep_alpha_cnt += st.engram_alpha_cnt;
+                tot_ep_cold += st.engram_pruned_cold; tot_ep_hot += st.engram_pruned_hot;
 
                 // 3) Strict Lossless Sequential Verification of vtoks[1 .. B_verify-1]
                 int n_acc = 0;
@@ -1131,7 +1157,7 @@ int main(int argc, char **argv) {
                     emit_piece(vtoks[k + 1]);
                     ++gen;
                     ++n_acc;
-                    if (think_budget > 0 && in_think && think_tok_cnt >= think_budget && think_end_id >= 0) {
+                    if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0) {
                         // Thinking budget reached inside speculative batch: cleanly rollback remaining tail and close </think>!
                         if (k + 1 < B_verify - 1) {
                             rt.rollback_to_snap(k + 1, pos + k + 2);
@@ -1239,6 +1265,10 @@ int main(int argc, char **argv) {
                                         last_ue_inj.num_chunks, last_ue_inj.window_tokens, last_ue_inj.total_tokens);
                         }
                     }
+                    if (rt.engram_prune) {
+                        const double mean_a = (tot_ep_alpha_cnt > 0) ? (sum_ep_alpha / tot_ep_alpha_cnt) : 0.0;
+                        std::printf(" · EGP k=%.2f/8 α=%.2f (c-%d/h-%d)", k_eff, mean_a, tot_ep_cold, tot_ep_hot);
+                    }
                     if (tc >= 88.0) std::printf(" · %sCPU %.0f°C%s%s", pal.warn, tc, pal.rst, pal.think);
                     if (proc_swp > 0) std::printf(" · %sSWAP %d MiB%s%s", pal.err, proc_swp, pal.rst, pal.think);
                     std::printf("%s\n", pal.rst);
@@ -1313,6 +1343,19 @@ int main(int argc, char **argv) {
                             last_ue_inj.num_chunks, last_ue_inj.window_tokens, last_ue_inj.total_tokens);
             }
             std::printf("\n");
+        }
+        if (rt.engram_prune && !json_chat && !chat_mode) {
+            const double mean_a = (tot_ep_alpha_cnt > 0) ? (sum_ep_alpha / tot_ep_alpha_cnt) : 0.0;
+            auto pct = [](std::vector<float> v, double q) -> float {
+                if (v.empty()) return 0.0f;
+                std::sort(v.begin(), v.end());
+                const std::size_t idx = std::min(v.size() - 1, static_cast<std::size_t>(q * static_cast<double>(v.size() - 1)));
+                return v[idx];
+            };
+            const float a_p50 = pct(rt.ep_alpha_samples, 0.50), a_p90 = pct(rt.ep_alpha_samples, 0.90);
+            const float r_p50 = pct(rt.ep_w7_ratio_samples, 0.50), r_p90 = pct(rt.ep_w7_ratio_samples, 0.90);
+            std::printf("[ENGRAM-PRUNE] k_eff=%.2f/8 | alpha mean=%.3f p50=%.3f p90=%.3f (thr=%.3f) | w7/w0 p50=%.2f p90=%.2f | pruned cold=%d hot=%d\n",
+                        k_eff, mean_a, a_p50, a_p90, rt.engram_prune_alpha, r_p50, r_p90, tot_ep_cold, tot_ep_hot);
         }
         if (profile_dense && !json_chat) {
             std::printf("[DENSE-PROFILE] prep %.1f + gemm %.1f + dn_conv %.1f + dn_rec %.1f + qsa %.1f = %.1f ms/t (B>=2 batched)\n",

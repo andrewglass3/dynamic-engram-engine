@@ -511,6 +511,7 @@ private:
             {"szczelina", "przerwa", "elektrod", "gap", "distanza", "abstand"},
             {"pasek", "paska", "belt", "cinghia", "riemen"},
             {"nóż", "noz", "ostrze", "wirnik", "blade", "auger", "lama", "coclea"},
+            {"odśnieżarka", "odśnieżarki", "odśnieżarce", "odsniezarka", "odsniezarce", "snowblower", "spazzaneve", "fresa"},
             {"konserwacja", "serwis", "wymiana", "maintenance", "service", "manutenzione", "wartung"},
             {"awaria", "usterka", "fault", "troubleshooting", "guasto"}
         };
