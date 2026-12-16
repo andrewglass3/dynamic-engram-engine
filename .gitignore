@@ -1,0 +1,23 @@
+# Build artifacts
+build/
+*.o
+*.a
+*.so
+
+# Model weights, caches, and dynamic user memory dumps
+*.gguf
+*.gguf_file
+*.n100cache
+*.n100df2
+*.n100state
+*.engram_delta
+*.profile
+
+# Temporary / IDE / Python artifacts
+*.tmp
+*.log
+__pycache__/
+*.pyc
+.context/
+.vscode/
+.DS_Store

@@ -1,0 +1,421 @@
+#pragma once
+// SAM-Context Injection for Dynamic User-Engram (.engram_delta)
+//   - Builds a lightweight inverted index directly over the already-loaded `user_sam_tokens`
+//     (zero extra .engram_delta format changes, minimal RAM overhead)
+//   - Skips Polish & English stopwords, supports Polish stem prefixes + technical code boosting
+//     (e.g. "3256", "SAE", "5W-30", "F7RTC")
+//   - Deduplicates overlapping windows and enforces a strict <= 512 token budget
+//   - Injects nothing (0 prefill overhead) for unrelated general questions!
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace n100 {
+
+struct UserEngramInjectResult {
+    std::string formatted_block;
+    int num_chunks = 0;
+    int total_tokens = 0;
+    int window_tokens = 0;
+    double top_score = 0.0;
+};
+
+class UserEngramContextIndex {
+public:
+    bool ready() const noexcept { return !sam_tokens_.empty() && !postings_.empty(); }
+
+    void clear() {
+        sam_tokens_.clear();
+        postings_.clear();
+        stem_postings_.clear();
+        bracket_postings_.clear();
+        n_windows_ = 1;
+    }
+
+    // Build inverted index over `tokens` using the engine's own `decode_fn(tok_id) -> std::string`.
+    void build(const std::vector<int32_t> &tokens,
+               const std::function<std::string(int32_t)> &decode_fn) {
+        clear();
+        if (tokens.empty()) return;
+        sam_tokens_ = tokens;
+        n_windows_ = std::max(1, static_cast<int>(tokens.size() / 128) + 1);
+
+        // Reconstruct words AND numbered table markers like [1]..[60] across BPE subword pieces.
+        std::string cur_word;
+        int cur_tok_start = 0;
+        bool in_bracket = false;
+        int bracket_val = 0;
+        int bracket_digits = 0;
+        int bracket_tok_start = 0;
+
+        auto flush_word = [&]() {
+            if (cur_word.empty()) return;
+            const std::string norm = normalize_word(cur_word);
+            if (is_indexable(norm)) {
+                auto &vec = postings_[norm];
+                if (vec.empty() || vec.back() != cur_tok_start) vec.push_back(cur_tok_start);
+                const std::string stem = utf8_stem_prefix(norm, 5);
+                if (!stem.empty() && stem != norm) {
+                    auto &svec = stem_postings_[stem];
+                    if (svec.empty() || svec.back() != cur_tok_start) svec.push_back(cur_tok_start);
+                }
+            }
+            cur_word.clear();
+        };
+
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            const std::string piece = decode_fn(tokens[i]);
+            for (unsigned char ch : piece) {
+                // Track numbered table item tags [1]..[60] (e.g. "[8] Olej silnikowy" <-> "[8] Olio motore SAE 5W-30")
+                if (ch == '[') {
+                    in_bracket = true;
+                    bracket_val = 0;
+                    bracket_digits = 0;
+                    bracket_tok_start = static_cast<int>(i);
+                } else if (in_bracket) {
+                    if (std::isdigit(ch) && bracket_digits < 2) {
+                        bracket_val = bracket_val * 10 + static_cast<int>(ch - '0');
+                        ++bracket_digits;
+                    } else if (ch == ']' && bracket_digits > 0 && bracket_val >= 1 && bracket_val <= 60) {
+                        auto &bvec = bracket_postings_[bracket_val];
+                        if (bvec.empty() || bvec.back() != bracket_tok_start) bvec.push_back(bracket_tok_start);
+                        in_bracket = false;
+                    } else {
+                        in_bracket = false;
+                    }
+                }
+
+                if (is_word_byte(ch)) {
+                    if (cur_word.empty()) cur_tok_start = static_cast<int>(i);
+                    cur_word.push_back(static_cast<char>(ch));
+                } else {
+                    flush_word();
+                }
+            }
+        }
+        flush_word();
+    }
+
+    // Retrieve up to `max_chunks` non-overlapping asymmetric (20% pre / 80% post) windows.
+    // Enforces IDF-weighted relevance >= `min_score` (default 4.5) AND >= 1 specific hit
+    // (idf >= 2.2 or technical code/number) so general C++/chat queries inject 0 tokens!
+    UserEngramInjectResult retrieve(
+        const std::string &current_query,
+        const std::vector<std::string> &recent_user_queries,
+        const std::function<std::string(int32_t)> &decode_fn,
+        int max_chunks = 3,
+        int window_toks = 160,
+        int max_total_tokens = 1024,
+        double min_score = 4.5) const {
+        UserEngramInjectResult res;
+        if (!ready() || max_chunks <= 0 || window_toks <= 0 || max_total_tokens <= 0) return res;
+
+        // Enforce total token budget <= max_total_tokens (default 512)
+        const int eff_chunks = std::min(max_chunks, std::max(1, max_total_tokens / std::max(32, window_toks)));
+        const int eff_win = std::min(window_toks, max_total_tokens / eff_chunks);
+
+        struct QTerm {
+            std::string word;
+            std::string stem;
+            double weight;
+            bool is_code;
+        };
+
+        std::unordered_map<std::string, QTerm> term_map;
+        auto add_query_text = [&](const std::string &txt, double base_mult) {
+            std::vector<std::string> words = extract_words(txt);
+            for (const std::string &w : words) {
+                if (!is_indexable(w)) continue;
+                const bool code = has_digit(w) || (w.size() >= 3 && w.find('-') != std::string::npos);
+                const double w_mult = base_mult * (code ? 2.6 : 1.0);
+                auto it = term_map.find(w);
+                if (it == term_map.end()) {
+                    term_map.emplace(w, QTerm{w, utf8_stem_prefix(w, 5), w_mult, code});
+                } else {
+                    it->second.weight = std::max(it->second.weight, w_mult);
+                }
+            }
+        };
+
+        int cur_query_terms = 0;
+        add_query_text(current_query, 1.0);
+        cur_query_terms = static_cast<int>(term_map.size());
+        // Include up to 2 most recent user turns with decayed weight for follow-up continuity ("a do modelu X?")
+        const std::size_t hist_take = std::min<std::size_t>(recent_user_queries.size(), 2);
+        for (std::size_t i = 0; i < hist_take; ++i) {
+            const std::string &prev_q = recent_user_queries[recent_user_queries.size() - 1 - i];
+            add_query_text(prev_q, (i == 0) ? 0.50 : 0.30);
+        }
+
+        if (term_map.empty()) return res;
+
+        // Score coarse buckets of width `stride` across `sam_tokens_`
+        const int stride = std::max(24, eff_win / 4);
+        const int n_toks = static_cast<int>(sam_tokens_.size());
+        const int n_bins = (n_toks + stride - 1) / stride;
+        std::vector<double> bin_score(static_cast<std::size_t>(n_bins), 0.0);
+        std::vector<int>    bin_unique_hits(static_cast<std::size_t>(n_bins), 0);
+        std::vector<int>    bin_code_hits(static_cast<std::size_t>(n_bins), 0);
+        std::vector<uint8_t> bin_has_specific(static_cast<std::size_t>(n_bins), 0);
+        std::vector<int>    seen_bin(static_cast<std::size_t>(n_bins), -1);
+
+        int term_id = 0;
+        for (const auto &kv : term_map) {
+            ++term_id;
+            const QTerm &qt = kv.second;
+
+            auto score_positions = [&](const std::vector<int> &positions, double match_scale, bool is_exact) {
+                if (positions.empty()) return;
+                // Count unique coarse document windows (doc_freq) for accurate IDF weighting
+                int doc_freq = 0;
+                int last_w = -1;
+                for (int pos : positions) {
+                    const int w = pos / 128;
+                    if (w != last_w) { ++doc_freq; last_w = w; }
+                }
+                if (!qt.is_code && doc_freq > std::max(8, n_windows_ * 3 / 5)) return;
+                const double idf = std::log(1.0 + static_cast<double>(n_windows_) / (1.0 + static_cast<double>(doc_freq)));
+                const bool is_specific = qt.is_code || (is_exact && idf >= 2.2);
+                const double contrib = qt.weight * match_scale * idf;
+                if (contrib <= 0.0) return;
+
+                for (int pos : positions) {
+                    const int b = std::clamp(pos / stride, 0, n_bins - 1);
+                    // Spread hit across immediate neighbor bins so words within the same window combine cleanly
+                    for (int db = -1; db <= 1; ++db) {
+                        const int nb = b + db;
+                        if (nb < 0 || nb >= n_bins) continue;
+                        if (seen_bin[static_cast<std::size_t>(nb)] == term_id) continue;
+                        seen_bin[static_cast<std::size_t>(nb)] = term_id;
+                        const double decay = (db == 0) ? 1.0 : 0.70;
+                        bin_score[static_cast<std::size_t>(nb)] += contrib * decay;
+                        bin_unique_hits[static_cast<std::size_t>(nb)] += 1;
+                        if (qt.is_code) bin_code_hits[static_cast<std::size_t>(nb)] += 1;
+                        if (is_specific) bin_has_specific[static_cast<std::size_t>(nb)] = 1;
+                    }
+                }
+            };
+
+            auto it_exact = postings_.find(qt.word);
+            if (it_exact != postings_.end()) {
+                score_positions(it_exact->second, 1.0, true);
+            } else if (!qt.stem.empty()) {
+                auto it_stem = stem_postings_.find(qt.stem);
+                if (it_stem != stem_postings_.end()) {
+                    score_positions(it_stem->second, 0.72, false);
+                }
+            }
+        }
+
+        // Pass 2: Cross-table linking for multilingual numbered manuals ([1]..[60])!
+        // Only triggered from bins that ALREADY pass `min_score` (prevents boosting unrelated queries!).
+        if (!bracket_postings_.empty()) {
+            std::vector<int> seed_bins;
+            for (int b = 0; b < n_bins; ++b) {
+                if (bin_has_specific[static_cast<std::size_t>(b)] &&
+                    bin_score[static_cast<std::size_t>(b)] >= min_score) {
+                    seed_bins.push_back(b);
+                }
+            }
+            std::sort(seed_bins.begin(), seed_bins.end(), [&](int a, int b) {
+                return bin_score[static_cast<std::size_t>(a)] > bin_score[static_cast<std::size_t>(b)];
+            });
+            if (seed_bins.size() > 3) seed_bins.resize(3);
+
+            std::unordered_set<int> linked_nums;
+            for (int sb : seed_bins) {
+                const int lo = std::max(0, sb * stride - stride);
+                const int hi = std::min(n_toks, (sb + 2) * stride);
+                for (const auto &kv : bracket_postings_) {
+                    const int num = kv.first;
+                    if (linked_nums.count(num)) continue;
+                    const auto &pos_vec = kv.second;
+                    if (pos_vec.size() < 2) continue;
+                    auto it_p = std::lower_bound(pos_vec.begin(), pos_vec.end(), lo);
+                    if (it_p != pos_vec.end() && *it_p < hi) {
+                        linked_nums.insert(num);
+                    }
+                }
+            }
+
+            if (!linked_nums.empty()) {
+                for (int num : linked_nums) {
+                    const auto it_bp = bracket_postings_.find(num);
+                    if (it_bp == bracket_postings_.end()) continue;
+                    std::unordered_set<int> boosted_bins;
+                    for (int pos : it_bp->second) {
+                        const int b = std::clamp(pos / stride, 0, n_bins - 1);
+                        if (!boosted_bins.insert(b).second) continue;
+                        const bool has_model_nearby =
+                            (bin_code_hits[static_cast<std::size_t>(b)] > 0) ||
+                            (b > 0 && bin_code_hits[static_cast<std::size_t>(b - 1)] > 0) ||
+                            (b > 1 && bin_code_hits[static_cast<std::size_t>(b - 2)] > 0) ||
+                            (b + 1 < n_bins && bin_code_hits[static_cast<std::size_t>(b + 1)] > 0);
+                        if (has_model_nearby) {
+                            bin_score[static_cast<std::size_t>(b)] += 1.80;
+                            bin_unique_hits[static_cast<std::size_t>(b)] += 1;
+                            bin_has_specific[static_cast<std::size_t>(b)] = 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collect candidate bins passing strict IDF threshold (`score >= min_score` AND >= 1 specific term;
+        // non-code windows also require >= 2 distinct matched terms AND >= 40% coverage of current query terms
+        // so long unrelated C++/coding prompts with 2 accidental common words never trigger injection!)
+        struct Cand {
+            int bin;
+            double score;
+        };
+        std::vector<Cand> cands;
+        const int min_non_code_hits = std::max(2, (cur_query_terms + 1) / 2); // >= 50% coverage of current query terms
+        for (int b = 0; b < n_bins; ++b) {
+            const double sc = bin_score[static_cast<std::size_t>(b)];
+            const bool specific = (bin_has_specific[static_cast<std::size_t>(b)] != 0);
+            const bool enough_terms = (bin_code_hits[static_cast<std::size_t>(b)] > 0) ||
+                                      (bin_unique_hits[static_cast<std::size_t>(b)] >= min_non_code_hits);
+            if (specific && enough_terms && sc >= min_score) {
+                cands.push_back({b, sc});
+            }
+        }
+        if (cands.empty()) return res;
+
+        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
+
+        // Select up to `eff_chunks` strictly non-overlapping ASYMMETRIC windows (20% pre / 80% post):
+        // Table headers and model titles sit above their rows/values, so biasing 80% forward captures full tables!
+        const int pre_toks = eff_win / 5;
+        std::vector<std::pair<int, int>> chosen_ranges;
+        for (const auto &c : cands) {
+            if (static_cast<int>(chosen_ranges.size()) >= eff_chunks) break;
+            const int anchor = std::min(n_toks - 1, c.bin * stride);
+            const int start = std::max(0, anchor - pre_toks);
+            const int end   = std::min(n_toks, start + eff_win);
+            bool overlaps = false;
+            for (const auto &r : chosen_ranges) {
+                if (start < r.second && end > r.first) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (overlaps) continue;
+            chosen_ranges.push_back({start, end});
+            if (res.top_score < c.score) res.top_score = c.score;
+        }
+        if (chosen_ranges.empty()) return res;
+
+        // Decode selected ranges in document order into a clean context block
+        std::sort(chosen_ranges.begin(), chosen_ranges.end());
+        std::string out = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        int tot_toks = 0;
+        for (std::size_t ci = 0; ci < chosen_ranges.size(); ++ci) {
+            if (ci > 0) out += "\n---\n";
+            const int s = chosen_ranges[ci].first;
+            const int e = chosen_ranges[ci].second;
+            tot_toks += (e - s);
+            for (int p = s; p < e; ++p) {
+                out += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
+            }
+        }
+        out += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+
+        res.formatted_block = std::move(out);
+        res.num_chunks = static_cast<int>(chosen_ranges.size());
+        res.total_tokens = tot_toks;
+        res.window_tokens = eff_win;
+        return res;
+    }
+
+private:
+    static bool is_word_byte(unsigned char c) noexcept {
+        return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.' || c == '+' || c == '#' || c >= 0x80;
+    }
+
+    static bool has_digit(const std::string &s) noexcept {
+        for (unsigned char c : s) if (std::isdigit(c)) return true;
+        return false;
+    }
+
+    static std::string normalize_word(const std::string &raw) {
+        std::string s = raw;
+        // Trim leading/trailing punctuation (-, ., _)
+        while (!s.empty() && (s.front() == '-' || s.front() == '.' || s.front() == '_')) s.erase(s.begin());
+        while (!s.empty() && (s.back() == '-' || s.back() == '.' || s.back() == '_')) s.pop_back();
+        for (char &c : s) {
+            if (static_cast<unsigned char>(c) < 0x80) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return s;
+    }
+
+    static std::string utf8_stem_prefix(const std::string &w, int max_chars) {
+        int chars = 0;
+        std::size_t byte_pos = 0;
+        while (byte_pos < w.size() && chars < max_chars) {
+            const unsigned char b = static_cast<unsigned char>(w[byte_pos]);
+            std::size_t step = 1;
+            if ((b & 0xE0u) == 0xC0u) step = 2;
+            else if ((b & 0xF0u) == 0xE0u) step = 3;
+            else if ((b & 0xF8u) == 0xF0u) step = 4;
+            byte_pos = std::min(w.size(), byte_pos + step);
+            ++chars;
+        }
+        return (chars >= max_chars && byte_pos < w.size()) ? w.substr(0, byte_pos) : "";
+    }
+
+    static bool is_stopword(const std::string &w) {
+        static const std::unordered_set<std::string> STOP = {
+            // Polish stopwords & generic prompt words
+            "a", "aby", "albo", "ale", "bardzo", "bez", "bo", "by", "co", "czy", "dla", "do", "gdy", "go",
+            "i", "ich", "ile", "instrukcja", "instrukcji", "ja", "jak", "jaka", "jaki", "jakie",
+            "jest", "jesli", "jeśli", "już", "każdy", "kazdy", "kiedy", "kto", "lub", "ma", "mają", "mi", "mnie",
+            "model", "modelu", "może", "można", "mozna", "na", "nad", "należy", "nalezy", "nam", "nie", "nim",
+            "o", "od", "on", "ona", "one", "oni", "oraz", "po", "pod", "podaj", "poza", "przed", "przez", "przy",
+            "się", "sie", "są", "sa", "ta", "tak", "tam", "te", "tego", "tej", "ten", "też", "to", "tu", "ty",
+            "tylko", "u", "w", "we", "więc", "wiecej", "wszystkie", "z", "za", "ze", "że", "żeby", "napisz", "krótki",
+            "krotki", "opisz", "powiedz", "wyjaśnij", "wyjasnij", "proszę", "prosze",
+            // English stopwords
+            "the", "and", "for", "with", "that", "this", "from", "what", "which", "where",
+            "when", "how", "are", "was", "were", "have", "has", "can", "should", "about",
+            "into", "your", "manual", "model"
+        };
+        return STOP.count(w) > 0;
+    }
+
+    static bool is_indexable(const std::string &w) {
+        if (w.size() < 2) return false;
+        if (has_digit(w)) return true; // Keep short codes like "5w", "48v", "x9"
+        if (w.size() < 3) return false;
+        return !is_stopword(w);
+    }
+
+    static std::vector<std::string> extract_words(const std::string &txt) {
+        std::vector<std::string> out;
+        std::string cur;
+        for (unsigned char ch : txt) {
+            if (is_word_byte(ch)) {
+                cur.push_back(static_cast<char>(ch));
+            } else if (!cur.empty()) {
+                out.push_back(normalize_word(cur));
+                cur.clear();
+            }
+        }
+        if (!cur.empty()) out.push_back(normalize_word(cur));
+        return out;
+    }
+
+    std::vector<int32_t> sam_tokens_;
+    std::unordered_map<std::string, std::vector<int>> postings_;
+    std::unordered_map<std::string, std::vector<int>> stem_postings_;
+    std::unordered_map<int, std::vector<int>> bracket_postings_;
+    int n_windows_ = 1;
+};
+
+} // namespace n100

@@ -1,0 +1,256 @@
+#include "qwen4_suffix_spec.hpp"
+#include "user_engram_context.hpp"
+#include "user_engram_delta.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+using namespace n100;
+
+static double read_self_vmrss_mib() {
+    std::ifstream f("/proc/self/status");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("VmRSS:", 0) == 0) {
+            double kb = 0.0;
+            if (std::sscanf(line.c_str(), "VmRSS: %lf kB", &kb) == 1) return kb / 1024.0;
+        }
+    }
+    return 0.0;
+}
+
+// Reversible whitespace-preserving tokenizer for self-contained unit testing (no 24 GB GGUF needed)
+struct ReversibleTestTokenizer {
+    std::unordered_map<std::string, int32_t> str2id;
+    std::vector<std::string> id2str;
+
+    int32_t intern(const std::string &piece) {
+        auto it = str2id.find(piece);
+        if (it != str2id.end()) return it->second;
+        const int32_t id = static_cast<int32_t>(id2str.size());
+        id2str.push_back(piece);
+        str2id.emplace(piece, id);
+        return id;
+    }
+
+    std::vector<int32_t> encode(const std::string &text) {
+        std::vector<int32_t> toks;
+        std::size_t i = 0;
+        while (i < text.size()) {
+            std::size_t j = i;
+            if (text[i] == ' ' || text[i] == '\n') {
+                ++j;
+            } else {
+                while (j < text.size() && text[j] != ' ' && text[j] != '\n') ++j;
+                if (j < text.size() && text[j] == ' ') ++j;
+            }
+            toks.push_back(intern(text.substr(i, j - i)));
+            i = j;
+        }
+        return toks;
+    }
+
+    std::string decode(int32_t id) const {
+        if (id < 0 || static_cast<std::size_t>(id) >= id2str.size()) return "";
+        return id2str[static_cast<std::size_t>(id)];
+    }
+};
+
+int main() {
+    std::printf("=== Dynamic User-Engram (.engram_delta + SAM-Context Injection) Smoke Test ===\n");
+
+    // 1) Generate ~55 KB Polish technical manual with a multi-column service table (STIGA ST 3256 P style)
+    std::string doc;
+    doc.reserve(64000);
+    const char *sections[4] = {
+        "Protokol KRYPTON-742 definiuje sterownik pompy kriogenicznej KRIOPUMP-X9 z maksymalnym cisnieniem roboczym 18.4 MPa oraz progiem alarmowym 19.2 MPa. ",
+        "Procedura awaryjna ZAWOR-OMEGA-11 wymaga odciecia zasilania szyny 48V w czasie ponizej 120 ms i zapisu telemetrii do rejestru NVME-LOG-04. ",
+        "Modul diagnostyczny SPEKTRUM-PL8 analizuje drgania lozysk ceramicznych przy czestotliwosci probkowania 64 kHz oraz temperaturze pracy -196 C. ",
+        "Kalibracja czujnika HALOGEN-903 odbywa sie co 720 godzin roboczych z tolerancja bledu ponizej 0.015 procent na kanale referencyjnym REF-DELTA. "
+    };
+    for (int r = 0; r < 270; ++r) {
+        doc += sections[r % 4];
+        if (r == 40) {
+            // Polish legend far away from the value table (multilingual manual layout)
+            doc += "\nLEGENDA POLSKA | [1] Typ silnika | [2] Pojemnosc skokowa | [6] Paliwo | [8] Olej silnikowy | [10] Swieca zaplonowa.\n";
+        }
+        if (r == 180) {
+            // Multilingual value table under model header: ~100 tokens of [1]..[6] BEFORE [8] and [10]!
+            // A symmetric 50/50 160-token window around "ST 3256 P" (80 tok post) would cut off before [8]/[10],
+            // while an asymmetric 20/80 window (128 tok post) + cross-table [8]/[10] linking captures them cleanly!
+            doc += "\nTABELLA DATI TECNICI | Model ST 3256 P | "
+                   "[1] Motore Loncin LC170FS quattro tempi benzina raffreddato ad aria forzata avviamento manuale | "
+                   "[2] Cilindrata nominale 212 cm3 monocilindrico valvole in testa OHV | "
+                   "[3] Potenza massima 4.4 kW a 3600 giri al minuto secondo norma SAE J1940 | "
+                   "[4] Larghezza lavoro fresa neve 56 cm doppio stadio con coclea dentata in acciaio | "
+                   "[5] Altezza bocca aspirazione neve 50 cm con slitte regolabili reversibili | "
+                   "[6] Carburante benzina verde senza piombo minimo 95 ottani serbatoio 3.0 L | "
+                   "[7] Trasmissione meccanica cinque marce avanti due retromarce ruote Snow Hog | "
+                   "[8] Olio motore SAE 5W-30 capacita 0.6 L | "
+                   "[10] Candela Torch F7RTC distanza elettrodi 0.7-0.8 mm.\n";
+        }
+        doc += "Sekcja numer " + std::to_string(r + 1) + " zatwierdzona przez inzyniera dyzurnego. "
+               "Przed uzycia maszyny pierwsza liczba kontroli w czasie pracy musi byc sprawdzona.\n";
+    }
+    assert(doc.size() >= 50000);
+
+    ReversibleTestTokenizer tok;
+    const std::vector<int32_t> doc_toks = tok.encode(doc);
+    std::printf("[1/6] Generated synthetic document: %zu B (%zu tokens)\n", doc.size(), doc_toks.size());
+
+    // 2) Simulate sliding-window B=256 ingest with overlap=48 and verify O(1) RAM + zero overlap duplication
+    const int chunk_size = 256;
+    const int overlap = 48;
+    const int stride = chunk_size - overlap;
+    const double rss_before = read_self_vmrss_mib();
+
+    UserEngramBuilder builder(4096);
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> ctx_vec(USER_ENGRAM_D_MODEL);
+    for (float &v : ctx_vec) v = nd(rng);
+
+    int off = 0;
+    while (off < static_cast<int>(doc_toks.size())) {
+        const int ch = std::min(chunk_size, static_cast<int>(doc_toks.size()) - off);
+        const int skip = (off == 0) ? 0 : overlap;
+        for (int b = skip; b < ch; ++b) {
+            const int gpos = off + b;
+            ctx_vec[static_cast<std::size_t>(doc_toks[static_cast<std::size_t>(gpos)] % USER_ENGRAM_D_MODEL)] += 0.25f;
+            const uint64_t h = user_engram_ngram_hash(doc_toks.data(), gpos, -1);
+            builder.observe_token(doc_toks[static_cast<std::size_t>(gpos)], h, ctx_vec.data(), 0.80f);
+        }
+        if (off + ch >= static_cast<int>(doc_toks.size())) break;
+        off += stride;
+    }
+    const double rss_after = read_self_vmrss_mib();
+    assert(builder.tokens_ingested() == doc_toks.size());
+    assert(builder.n_entries() > 200);
+    assert(rss_after - rss_before < 64.0);
+
+    const std::string delta_path = "/tmp/smoke_test_50kb.engram_delta";
+    std::size_t written_bytes = 0;
+    std::string err;
+    const bool saved = builder.save_atomic(delta_path, overlap, &written_bytes, &err);
+    assert(saved && err.empty());
+    assert((written_bytes % USER_ENGRAM_SECTOR) == 0);
+    std::printf("[2/6] Ingest & atomic save OK: %s (%.2f MiB, %u/%u entries, %zu SAM tok, VmRSS %.1f -> %.1f MiB)\n",
+                delta_path.c_str(), static_cast<double>(written_bytes) / (1024.0 * 1024.0),
+                builder.n_entries(), builder.n_buckets(), builder.sam_size(), rss_before, rss_after);
+
+    // 3) Reopen via UserEngramIoReader (O_DIRECT + io_uring/pread) & verify L2-norm-matched blend + gate <= 0.30
+    UserEngramIoReader reader;
+    reader.max_gate = 0.30f;
+    const bool opened = reader.open_delta(delta_path, &err);
+    assert(opened && err.empty());
+    assert(reader.hdr.n_entries == builder.n_entries());
+    assert(reader.sam_tokens.size() == doc_toks.size());
+
+    uint64_t q_hashes[8]{};
+    for (int b = 0; b < 8; ++b) {
+        q_hashes[b] = user_engram_ngram_hash(doc_toks.data(), 10 + b * 7, -1);
+    }
+    std::vector<float> ple_batch(8 * USER_ENGRAM_D_MODEL);
+    for (float &v : ple_batch) v = 0.5f * nd(rng);
+    std::vector<float> orig_norms(8, 0.0f);
+    for (int b = 0; b < 8; ++b) {
+        double n2 = 0.0;
+        for (int d = 0; d < USER_ENGRAM_D_MODEL; ++d) {
+            const double x = ple_batch[static_cast<std::size_t>(b) * USER_ENGRAM_D_MODEL + static_cast<std::size_t>(d)];
+            n2 += x * x;
+        }
+        orig_norms[static_cast<std::size_t>(b)] = static_cast<float>(std::sqrt(n2));
+    }
+
+    reader.submit_async_batch(q_hashes, 8);
+    int tries = 0;
+    const int hits = reader.wait_and_blend_batch(ple_batch.data(), 8, &tries);
+    assert(tries == 8);
+    assert(hits >= 6);
+    for (int b = 0; b < 8; ++b) {
+        double n2 = 0.0;
+        for (int d = 0; d < USER_ENGRAM_D_MODEL; ++d) {
+            const double x = ple_batch[static_cast<std::size_t>(b) * USER_ENGRAM_D_MODEL + static_cast<std::size_t>(d)];
+            n2 += x * x;
+        }
+        const float ratio = static_cast<float>(std::sqrt(n2)) / orig_norms[static_cast<std::size_t>(b)];
+        assert(ratio >= 0.65f && ratio <= 1.05f);
+    }
+    std::printf("[3/6] Parallel io_uring/O_DIRECT lookup OK: hits=%d/%d (backend=%s, L2 norm ratio strictly bounded)\n",
+                hits, tries, (reader.io && reader.io->using_io_uring) ? "io_uring" : "pread");
+
+    // 4) Verify SAM suffix boost on document vocabulary
+    const std::string query_phrase = "Protokol KRYPTON-742 definiuje sterownik pompy kriogenicznej KRIOPUMP-X9 z maksymalnym cisnieniem roboczym 18.4 MPa";
+    const std::vector<int32_t> q_toks = tok.encode(query_phrase);
+    int base_hits = 0, ue_hits = 0, total_q = 0;
+    for (std::size_t i = 4; i + 2 < q_toks.size(); ++i) {
+        ++total_q;
+        int32_t out_toks[5]{};
+        const int n0 = qwen4_suffix_lookup(nullptr, 0, q_toks.data() + i - 4, 4, 3, out_toks, 4, 12);
+        if (n0 > 0 && out_toks[0] == q_toks[i]) ++base_hits;
+        const int n1 = qwen4_suffix_lookup(reader.sam_tokens.data(), static_cast<int>(reader.sam_tokens.size()),
+                                           q_toks.data() + i - 4, 4, 3, out_toks, 4, 12);
+        if (n1 > 0 && out_toks[0] == q_toks[i]) ++ue_hits;
+    }
+    assert(base_hits == 0);
+    assert(ue_hits * 100 >= total_q * 85);
+    std::printf("[4/6] SAM domain vocabulary boost OK: baseline=%d/%d (0%%) -> with .engram_delta=%d/%d (%.0f%%)\n",
+                base_hits, total_q, ue_hits, total_q, 100.0 * ue_hits / std::max(1, total_q));
+
+    // 5) SAM-Context Injection Scenario A: asymmetric 20/80 window + cross-table [8]/[10] linking + 1024t budget!
+    UserEngramContextIndex ctx_idx;
+    auto dec = [&](int32_t id) { return tok.decode(id); };
+    ctx_idx.build(reader.sam_tokens, dec);
+    assert(ctx_idx.ready());
+
+    // Multilingual cross-table query: Polish labels ("Olej silnikowy", "Swieca zaplonowa") + model ("ST 3256 P")
+    // must bridge via [8]/[10] to the Italian value table containing "SAE 5W-30" & "F7RTC"!
+    const std::string q1 = "Jaki olej silnikowy i swieca zaplonowa do modelu ST 3256 P?";
+    const auto inj1 = ctx_idx.retrieve(q1, {}, dec, 3, 280, 1024);
+    assert(inj1.num_chunks >= 1 && inj1.num_chunks <= 3);
+    assert(inj1.total_tokens <= 1024);
+    assert(inj1.window_tokens == 280); // Not silently truncated to 256 by old 512t ceiling!
+    assert(inj1.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]") != std::string::npos);
+    assert(inj1.formatted_block.find("F7RTC") != std::string::npos);
+    assert(inj1.formatted_block.find("SAE 5W-30") != std::string::npos);
+
+    // Asymmetric 20/80 test with tighter 180-token window anchored at header "ST 3256 P":
+    // ~144 tokens AFTER the header reaches [8] SAE 5W-30 & [10] F7RTC (symmetric 50/50 = 90 tok would miss!)
+    const std::string q2 = "podaj parametry ST 3256 P";
+    const auto inj2 = ctx_idx.retrieve(q2, {q1}, dec, 3, 180, 1024);
+    assert(inj2.num_chunks >= 1 && inj2.total_tokens <= 1024);
+    assert(inj2.formatted_block.find("3256") != std::string::npos);
+    assert(inj2.formatted_block.find("SAE 5W-30") != std::string::npos);
+    assert(inj2.formatted_block.find("F7RTC") != std::string::npos);
+    std::printf("[5/6] SAM-Context Injection (20/80 + cross-table [8]/[10] + 1024t) OK: T1=%dx%dt (%dt) T2=%dx%dt (%dt) -> found F7RTC & SAE 5W-30\n",
+                inj1.num_chunks, inj1.window_tokens, inj1.total_tokens,
+                inj2.num_chunks, inj2.window_tokens, inj2.total_tokens);
+
+    // 6) SAM-Context Injection Scenario B: unrelated C++ query sharing common Polish words ("liczba", "pierwsza", "uzycia", "czasie")
+    //    + unrelated literary query -> BOTH must inject 0 chunks (0 prefill overhead!)
+    const std::string q_cpp = "Napisz w C++ funkcje sprawdzajaca czy liczba jest pierwsza do uzycia w krotkim czasie";
+    const auto inj_cpp = ctx_idx.retrieve(q_cpp, {}, dec, 3, 280, 1024, 4.5);
+    assert(inj_cpp.num_chunks == 0);
+    assert(inj_cpp.total_tokens == 0);
+    assert(inj_cpp.formatted_block.empty());
+
+    const std::string q_unrelated = "Napisz krotki wiersz o jesieni w gorach i kolorowych lisciach";
+    const auto inj_none = ctx_idx.retrieve(q_unrelated, {}, dec, 3, 280, 1024, 4.5);
+    assert(inj_none.num_chunks == 0);
+    assert(inj_none.total_tokens == 0);
+    assert(inj_none.formatted_block.empty());
+    std::printf("[6/6] SAM-Context Injection (C++ w/ common words & unrelated query) OK: 0 chunks injected (0 prefill overhead)\n");
+
+    std::error_code ec;
+    std::filesystem::remove(delta_path, ec);
+    std::printf("ALL SMOKE TESTS PASSED!\n");
+    return 0;
+}
