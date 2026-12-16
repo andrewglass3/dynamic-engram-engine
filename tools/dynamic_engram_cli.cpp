@@ -5,6 +5,7 @@
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
+#include "user_engram_ingest_v2.hpp"
 #include "user_engram_library.hpp"
 
 #include <algorithm>
@@ -209,43 +210,6 @@ static int32_t sample_token(
     return sample_from_dist(dist, rng);
 }
 
-static std::string compact_pdf_layout_columns(const std::string &raw) {
-    std::string out;
-    out.reserve(raw.size());
-    std::size_t i = 0;
-    int blank_lines = 0;
-    while (i < raw.size()) {
-        std::size_t nl = raw.find('\n', i);
-        if (nl == std::string::npos) nl = raw.size();
-        std::string line = raw.substr(i, nl - i);
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        // Trim leading/trailing spaces on each line, collapse >=3 internal spaces into " | "
-        std::size_t a = 0;
-        while (a < line.size() && (line[a] == ' ' || line[a] == '\t')) ++a;
-        std::size_t b = line.size();
-        while (b > a && (line[b - 1] == ' ' || line[b - 1] == '\t')) --b;
-        if (a == b) {
-            if (++blank_lines <= 1) out.push_back('\n');
-        } else {
-            blank_lines = 0;
-            int sp_run = 0;
-            for (std::size_t k = a; k < b; ++k) {
-                if (line[k] == ' ' || line[k] == '\t') {
-                    ++sp_run;
-                } else {
-                    if (sp_run >= 3) out += " | ";
-                    else if (sp_run > 0) out.push_back(' ');
-                    sp_run = 0;
-                    out.push_back(line[k]);
-                }
-            }
-            out.push_back('\n');
-        }
-        i = (nl < raw.size()) ? (nl + 1) : raw.size();
-    }
-    return out;
-}
-
 static bool load_document_text_file(const std::string &path, std::string &out,
                                     bool pdf_layout = true, std::string *err_out = nullptr) {
     out.clear();
@@ -269,7 +233,7 @@ static bool load_document_text_file(const std::string &path, std::string &out,
             if (err_out) *err_out = "pdftotext failed (install poppler-utils) or PDF has no text layer: " + path;
             return false;
         }
-        out = pdf_layout ? compact_pdf_layout_columns(raw) : std::move(raw);
+        out = pdf_layout ? structure_aware_preprocess_document(raw, true) : std::move(raw);
         return !out.empty();
     }
     std::ifstream pf(path, std::ios::binary);
@@ -277,7 +241,9 @@ static bool load_document_text_file(const std::string &path, std::string &out,
         if (err_out) *err_out = "Cannot open ingest file: " + path;
         return false;
     }
-    out.assign(std::istreambuf_iterator<char>(pf), std::istreambuf_iterator<char>());
+    std::string raw((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+    const bool has_ff = (raw.find('\f') != std::string::npos);
+    out = structure_aware_preprocess_document(raw, has_ff);
     return !out.empty();
 }
 
@@ -1476,6 +1442,7 @@ int main(int argc, char **argv) {
                 "%s│%s  %s/load-state <nazwa>%s    wznów sesję z NVMe bez powtarzania prefillu\n"
                 "%s│%s  %s/states%s                lista zapisanych sesji (~/.cache/n100-sessions/)\n"
                 "%s│%s  %s/engrams%s / %s/engram <x>%s lista i przełączanie .engram_delta (nazwa|auto|off|rescan)\n"
+                "%s│%s  %s/remember <tekst>%s      zapisz nowe ustalenie/regułę na stałe do .engram_delta (NVMe)\n"
                 "%s│%s  %s/status%s / %s/stats%s       stan sprzętu i kontekstu / szczegółowe czasy warstw\n"
                 "%s│%s  %s/reset%s / %s/clear%s / %s/quit%s wyczyść pamięć rozmowy / ekran / wyjdź\n"
                 "%s│%s  %sCtrl+C%s w trakcie odpowiedzi przerywa generowanie • %sCtrl+Shift+V%s wkleja blok\n"
@@ -1493,6 +1460,7 @@ int main(int argc, char **argv) {
                 pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
+                pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.warn, pal.rst, pal.hdr, pal.rst,
@@ -1634,6 +1602,59 @@ int main(int argc, char **argv) {
                     std::printf("%s  [Nie znaleziono dokumentu '%s' — wpisz /engrams aby zobaczyć listę]%s\n",
                                 pal.warn, arg.c_str(), pal.rst);
                 }
+                continue;
+            }
+            if (line == "/remember" || line.rfind("/remember ", 0) == 0) {
+                std::string note = (line.size() > 10) ? line.substr(10) : "";
+                while (!note.empty() && (note.front() == ' ' || note.front() == '\t')) note.erase(note.begin());
+                if (note.empty()) {
+                    std::printf("%s  [Użycie: /remember <fakt lub reguła do zapamiętania na NVMe>]%s\n", pal.think, pal.rst);
+                    continue;
+                }
+                // Choose target .engram_delta: pinned file, or <dir>/session_notes.engram_delta, or ~/.cache/n100-engrams/session_notes.engram_delta
+                std::string target_path;
+                if (ue_lib.mode == UserEngramLibMode::PINNED && ue_lib.pinned_idx >= 0 &&
+                    static_cast<std::size_t>(ue_lib.pinned_idx) < ue_lib.entries().size()) {
+                    target_path = ue_lib.entries()[static_cast<std::size_t>(ue_lib.pinned_idx)].path;
+                } else if (!ue_lib.source_dir.empty()) {
+                    target_path = (std::filesystem::path(ue_lib.source_dir) / "session_notes.engram_delta").string();
+                } else {
+                    const char *home = std::getenv("HOME");
+                    std::filesystem::path dir = home ? (std::filesystem::path(home) / ".cache" / "n100-engrams")
+                                                     : std::filesystem::path("/tmp/n100-engrams");
+                    target_path = (dir / "session_notes.engram_delta").string();
+                }
+
+                const double tr0 = Qwen4MoeRuntime::now_ms();
+                const std::vector<int32_t> note_toks = gguf.encode("[NOTATKA] " + note + "\n");
+                alignas(32) float ctx_vec[Qwen4MoeRuntime::D_MODEL]{};
+                const std::size_t te_rb = ggml_row_bytes(rt.tok_embd_type, Qwen4MoeRuntime::D_MODEL);
+                const float inv_n = 1.0f / static_cast<float>(std::max<std::size_t>(1, note_toks.size()));
+                for (int32_t tid : note_toks) {
+                    if (tid < 0 || tid >= rt.vocab_size) continue;
+                    alignas(32) float emb[Qwen4MoeRuntime::D_MODEL];
+                    dequant_row_ggml(rt.tok_embd_ptr + static_cast<std::size_t>(tid) * te_rb,
+                                     rt.tok_embd_type, emb, Qwen4MoeRuntime::D_MODEL);
+                    for (int d = 0; d < Qwen4MoeRuntime::D_MODEL; ++d) ctx_vec[d] += emb[d] * inv_n;
+                }
+
+                std::string aerr;
+                if (!append_live_note_to_engram_delta(target_path, note_toks, ctx_vec, rt.ple_cfg.eos_token_id, 1024, &aerr)) {
+                    std::printf("%s  [Błąd /remember: %s]%s\n", pal.err, aerr.c_str(), pal.rst);
+                    continue;
+                }
+                const int idx = ue_lib.add_file(target_path, decode_tok_fn, &aerr);
+                if (idx >= 0) {
+                    if (ue_lib.mode == UserEngramLibMode::OFF) ue_lib.set_auto();
+                    if (ue_lib.active_io_idx == idx || ue_lib.active_io_idx < 0) {
+                        ue_lib.active_io_idx = -1; // Force reload of updated O_DIRECT fd + SAM tokens
+                        sync_active_user_engram(idx);
+                    }
+                }
+                const double tr_ms = Qwen4MoeRuntime::now_ms() - tr0;
+                std::printf("%s  ✓ Zapamiętano w %s (%zu tok, %.1f ms, VmRSS %.2f GiB) — aktywne od razu!%s\n",
+                            pal.ok, std::filesystem::path(target_path).filename().c_str(),
+                            note_toks.size(), tr_ms, read_vmrss_mib() / 1024.0, pal.rst);
                 continue;
             }
             if (line == "/reset") {

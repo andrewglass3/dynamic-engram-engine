@@ -421,4 +421,139 @@ private:
     bool has_pending_ = false;
 };
 
+// ============================================================================
+// 3. Stage 4: Live Session Append (/remember <fact/rule>)
+//    Appends new tokens + 4 KiB hash buckets into an existing (or newly created)
+//    .engram_delta file atomically (.tmp -> rename) with zero persistent RAM growth!
+// ============================================================================
+inline bool append_live_note_to_engram_delta(
+    const std::string &path,
+    const std::vector<int32_t> &note_tokens,
+    const float *ctx_vec_2048,
+    int32_t eos_id = -1,
+    uint32_t default_buckets_if_new = 1024,
+    std::string *err_out = nullptr) {
+    if (note_tokens.empty() || !ctx_vec_2048) {
+        if (err_out) *err_out = "Empty note tokens or null context vector";
+        return false;
+    }
+
+    UserEngramHeader hdr{};
+    std::vector<UserEngramBucket> buckets;
+    std::vector<int32_t> sam_tokens;
+
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec) && std::filesystem::is_regular_file(path, ec);
+    if (exists) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) {
+            if (err_out) *err_out = "Cannot open .engram_delta for append: " + path;
+            return false;
+        }
+        in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+        if (!in || hdr.magic != USER_ENGRAM_MAGIC || hdr.version != USER_ENGRAM_VERSION ||
+            hdr.d_model != USER_ENGRAM_D_MODEL || hdr.n_buckets == 0 || (hdr.n_buckets & (hdr.n_buckets - 1U)) != 0U) {
+            if (err_out) *err_out = "Invalid existing .engram_delta header: " + path;
+            return false;
+        }
+        buckets.resize(hdr.n_buckets);
+        in.seekg(static_cast<std::streamoff>(hdr.buckets_file_off));
+        in.read(reinterpret_cast<char *>(buckets.data()),
+                static_cast<std::streamsize>(buckets.size() * sizeof(UserEngramBucket)));
+        if (hdr.n_sam_tokens > 0) {
+            sam_tokens.resize(hdr.n_sam_tokens);
+            in.seekg(static_cast<std::streamoff>(hdr.sam_file_off));
+            in.read(reinterpret_cast<char *>(sam_tokens.data()),
+                    static_cast<std::streamsize>(sam_tokens.size() * sizeof(int32_t)));
+        }
+        if (!in) {
+            if (err_out) *err_out = "Failed reading existing .engram_delta: " + path;
+            return false;
+        }
+    } else {
+        std::filesystem::path p(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+        uint32_t nb = 1U;
+        while (nb < std::max<uint32_t>(256U, default_buckets_if_new)) nb <<= 1U;
+        hdr.magic            = USER_ENGRAM_MAGIC;
+        hdr.version          = USER_ENGRAM_VERSION;
+        hdr.d_model          = USER_ENGRAM_D_MODEL;
+        hdr.n_buckets        = nb;
+        hdr.n_entries        = 0;
+        hdr.n_sam_tokens     = 0;
+        hdr.tokens_ingested  = 0;
+        hdr.overlap_tokens   = 0;
+        hdr.avg_surprise     = 0.95f;
+        hdr.max_surprise     = 0.95f;
+        hdr.buckets_file_off = USER_ENGRAM_SECTOR;
+        buckets.resize(nb);
+        std::memset(buckets.data(), 0, buckets.size() * sizeof(UserEngramBucket));
+    }
+
+    double n2 = 0.0;
+    for (int d = 0; d < USER_ENGRAM_D_MODEL; ++d) n2 += static_cast<double>(ctx_vec_2048[d]) * static_cast<double>(ctx_vec_2048[d]);
+    const float l2 = static_cast<float>(std::sqrt(n2));
+    uint8_t q8_note[USER_ENGRAM_Q8_BYTES]{};
+    user_engram_quantize_q8_0(ctx_vec_2048, q8_note);
+
+    const std::size_t base_pos = sam_tokens.size();
+    sam_tokens.insert(sam_tokens.end(), note_tokens.begin(), note_tokens.end());
+    const uint64_t mask = static_cast<uint64_t>(hdr.n_buckets - 1U);
+
+    for (std::size_t i = 0; i < note_tokens.size(); ++i) {
+        const int gpos = static_cast<int>(base_pos + i);
+        const uint64_t nh = user_engram_ngram_hash(sam_tokens.data(), gpos, eos_id);
+        UserEngramBucket &slot = buckets[static_cast<std::size_t>(nh & mask)];
+        if (slot.ngram_hash == 0ULL) ++hdr.n_entries;
+        slot.ngram_hash = nh;
+        slot.surprise_weight = 0.95f;
+        slot.vec_l2_norm = l2;
+        slot.hit_count = std::max<uint32_t>(1U, slot.hit_count + 1U);
+        std::memcpy(slot.q8_vec, q8_note, USER_ENGRAM_Q8_BYTES);
+    }
+
+    hdr.tokens_ingested += static_cast<uint64_t>(note_tokens.size());
+    hdr.n_sam_tokens = static_cast<uint32_t>(sam_tokens.size());
+    hdr.sam_file_off = USER_ENGRAM_SECTOR + static_cast<uint64_t>(hdr.n_buckets) * USER_ENGRAM_SECTOR;
+    hdr.max_surprise = std::max(hdr.max_surprise, 0.95f);
+
+    uint64_t cksum = 14695981039346656037ULL;
+    cksum = fnv1a_update(cksum, buckets.data(), buckets.size() * sizeof(UserEngramBucket));
+    if (!sam_tokens.empty()) {
+        cksum = fnv1a_update(cksum, sam_tokens.data(), sam_tokens.size() * sizeof(int32_t));
+    }
+    hdr.checksum_fnv1a = cksum;
+
+    const std::string tmp = path + ".tmp";
+    std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        if (err_out) *err_out = "Cannot open temp file for atomic append: " + tmp;
+        return false;
+    }
+    out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+    out.write(reinterpret_cast<const char *>(buckets.data()),
+              static_cast<std::streamsize>(buckets.size() * sizeof(UserEngramBucket)));
+    const std::size_t sam_bytes = sam_tokens.size() * sizeof(int32_t);
+    if (sam_bytes > 0) {
+        out.write(reinterpret_cast<const char *>(sam_tokens.data()), static_cast<std::streamsize>(sam_bytes));
+    }
+    const std::size_t rem = sam_bytes % USER_ENGRAM_SECTOR;
+    if (rem != 0) {
+        std::vector<uint8_t> zpad(USER_ENGRAM_SECTOR - rem, 0);
+        out.write(reinterpret_cast<const char *>(zpad.data()), static_cast<std::streamsize>(zpad.size()));
+    }
+    out.flush();
+    if (!out) {
+        if (err_out) *err_out = "Write failed during live append: " + tmp;
+        return false;
+    }
+    out.close();
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        if (err_out) *err_out = "Atomic rename failed: " + ec.message();
+        return false;
+    }
+    return true;
+}
+
 } // namespace n100

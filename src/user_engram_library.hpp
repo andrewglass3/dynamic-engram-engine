@@ -47,9 +47,23 @@ public:
 
     void clear() {
         entries_.clear();
+        global_df_.clear();
+        global_n_windows_ = 0;
         pinned_idx = -1;
         active_io_idx = -1;
         mode = UserEngramLibMode::OFF;
+    }
+
+    void rebuild_global_idf() {
+        global_df_.clear();
+        global_n_windows_ = 0;
+        for (const auto &e : entries_) {
+            if (!e.ctx_index.ready()) continue;
+            global_n_windows_ += e.ctx_index.num_windows();
+            for (const auto &kv : e.ctx_index.postings()) {
+                global_df_[kv.first] += UserEngramContextIndex::count_doc_windows(kv.second);
+            }
+        }
     }
 
     int add_file(const std::string &path, const std::function<std::string(int32_t)> &decode_fn,
@@ -85,6 +99,7 @@ public:
                 entries_[i].hdr = hdr;
                 entries_[i].file_bytes = fbytes;
                 entries_[i].ctx_index.build(sam_toks, decode_fn);
+                rebuild_global_idf();
                 return static_cast<int>(i);
             }
         }
@@ -96,6 +111,7 @@ public:
         entry.file_bytes = fbytes;
         entry.ctx_index.build(sam_toks, decode_fn);
         entries_.push_back(std::move(entry));
+        rebuild_global_idf();
         return static_cast<int>(entries_.size()) - 1;
     }
 
@@ -178,24 +194,91 @@ public:
             if (max_chunks > 0 && entries_[static_cast<std::size_t>(pinned_idx)].ctx_index.ready()) {
                 out.inj = entries_[static_cast<std::size_t>(pinned_idx)].ctx_index.retrieve(
                     current_query, recent_user_queries, decode_fn,
-                    max_chunks, window_toks, max_total_tokens, min_score, min_gap_tokens);
+                    max_chunks, window_toks, max_total_tokens, min_score, min_gap_tokens,
+                    entries_[static_cast<std::size_t>(pinned_idx)].name,
+                    &global_df_, global_n_windows_);
             }
             return out;
         }
 
-        // AUTO mode: pick the document with the highest IDF top_score >= min_score
-        double best_score = 0.0;
+        // AUTO mode: evaluate every document with shared library-wide IDF!
+        // Give user `session_notes` a 1.4x priority boost AND fuse 1 chunk from `session_notes`
+        // with up to (max_chunks - 1) chunks from the best main manual whenever BOTH match!
+        auto strip_outer_tags = [](const std::string &blk) -> std::string {
+            const std::string open_t = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+            const std::string close_t = "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+            std::size_t a = (blk.rfind(open_t, 0) == 0) ? open_t.size() : 0;
+            std::size_t b = blk.size();
+            if (b >= close_t.size() && blk.compare(b - close_t.size(), close_t.size(), close_t) == 0) {
+                b -= close_t.size();
+            }
+            return (b > a) ? blk.substr(a, b - a) : blk;
+        };
+
+        int notes_idx = -1;
+        UserEngramInjectResult notes_res{};
+        int best_main_idx = -1;
+        double best_main_score = 0.0;
+        UserEngramInjectResult best_main_res{};
+
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             const auto &e = entries_[i];
             if (!e.ctx_index.ready()) continue;
+            const bool is_notes = (e.name == "session_notes");
+            const int req_chunks = is_notes ? 1 : std::max(1, max_chunks);
             const auto r = e.ctx_index.retrieve(
                 current_query, recent_user_queries, decode_fn,
-                std::max(1, max_chunks), window_toks, max_total_tokens, min_score, min_gap_tokens);
-            if (r.num_chunks > 0 && r.top_score > best_score) {
-                best_score = r.top_score;
-                out.doc_idx = static_cast<int>(i);
-                out.inj = (max_chunks > 0) ? r : UserEngramInjectResult{};
+                req_chunks, window_toks, max_total_tokens, min_score, min_gap_tokens,
+                e.name, &global_df_, global_n_windows_);
+            if (r.num_chunks <= 0) continue;
+
+            if (is_notes) {
+                notes_idx = static_cast<int>(i);
+                notes_res = r;
+            } else if (r.top_score > best_main_score) {
+                best_main_score = r.top_score;
+                best_main_idx = static_cast<int>(i);
+                best_main_res = r;
             }
+        }
+
+        if (notes_idx >= 0 && best_main_idx >= 0) {
+            // Hybrid fusion: 1 top user note chunk + up to (max_chunks - 1) chunks from the main manual!
+            const int main_budget = std::max(window_toks, max_total_tokens - notes_res.total_tokens);
+            const int main_chunks = std::max(1, max_chunks - 1);
+            UserEngramInjectResult trimmed_main = best_main_res;
+            if (max_chunks > 1 && best_main_res.num_chunks > main_chunks) {
+                trimmed_main = entries_[static_cast<std::size_t>(best_main_idx)].ctx_index.retrieve(
+                    current_query, recent_user_queries, decode_fn,
+                    main_chunks, window_toks, main_budget, min_score, min_gap_tokens,
+                    entries_[static_cast<std::size_t>(best_main_idx)].name,
+                    &global_df_, global_n_windows_);
+            }
+            const bool notes_wins_io = (notes_res.top_score * 1.40 >= best_main_score);
+            out.doc_idx = notes_wins_io ? notes_idx : best_main_idx;
+            if (max_chunks > 0) {
+                out.inj.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" +
+                                          strip_outer_tags(notes_res.formatted_block) +
+                                          "\n---\n" +
+                                          strip_outer_tags(trimmed_main.formatted_block) +
+                                          "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+                out.inj.num_chunks = notes_res.num_chunks + trimmed_main.num_chunks;
+                out.inj.total_tokens = notes_res.total_tokens + trimmed_main.total_tokens;
+                out.inj.window_tokens = window_toks;
+                out.inj.top_score = std::max(notes_res.top_score * 1.40, best_main_score);
+            }
+            return out;
+        }
+        if (notes_idx >= 0) {
+            out.doc_idx = notes_idx;
+            out.inj = (max_chunks > 0) ? notes_res : UserEngramInjectResult{};
+            out.inj.top_score = notes_res.top_score * 1.40;
+            return out;
+        }
+        if (best_main_idx >= 0) {
+            out.doc_idx = best_main_idx;
+            out.inj = (max_chunks > 0) ? best_main_res : UserEngramInjectResult{};
+            return out;
         }
         return out;
     }
@@ -210,6 +293,8 @@ public:
 
 private:
     std::vector<UserEngramDocEntry> entries_;
+    std::unordered_map<std::string, int> global_df_;
+    int global_n_windows_ = 0;
 };
 
 } // namespace n100

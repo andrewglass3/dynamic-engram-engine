@@ -30,12 +30,25 @@ struct UserEngramInjectResult {
 class UserEngramContextIndex {
 public:
     bool ready() const noexcept { return !sam_tokens_.empty() && !postings_.empty(); }
+    int num_windows() const noexcept { return n_windows_; }
+    const std::unordered_map<std::string, std::vector<int>> &postings() const noexcept { return postings_; }
+
+    static int count_doc_windows(const std::vector<int> &positions) noexcept {
+        int df = 0, last_w = -1;
+        for (int pos : positions) {
+            const int w = pos / 128;
+            if (w != last_w) { ++df; last_w = w; }
+        }
+        return df;
+    }
 
     void clear() {
         sam_tokens_.clear();
         postings_.clear();
         stem_postings_.clear();
         bracket_postings_.clear();
+        newline_tok_flags_.clear();
+        structured_tok_flags_.clear();
         n_windows_ = 1;
     }
 
@@ -45,7 +58,11 @@ public:
         clear();
         if (tokens.empty()) return;
         sam_tokens_ = tokens;
-        n_windows_ = std::max(1, static_cast<int>(tokens.size() / 128) + 1);
+        newline_tok_flags_.assign(tokens.size(), 0);
+        structured_tok_flags_.assign(tokens.size(), 0);
+        // Floor n_windows_ at 16 so small live-note files (/remember) still get healthy IDF (~2.2 for df=1)
+        // while large documents (n_windows_ > 16) are completely unaffected.
+        n_windows_ = std::max(16, static_cast<int>(tokens.size() / 128) + 1);
 
         // Reconstruct words AND numbered table markers like [1]..[60] across BPE subword pieces.
         std::string cur_word;
@@ -72,6 +89,11 @@ public:
 
         for (std::size_t i = 0; i < tokens.size(); ++i) {
             const std::string piece = decode_fn(tokens[i]);
+            if (piece.find('\n') != std::string::npos) newline_tok_flags_[i] = 1;
+            if (piece.find('|') != std::string::npos || piece.find("Str.") != std::string::npos ||
+                piece.find("Tabela") != std::string::npos || piece.find("NOTATKA") != std::string::npos) {
+                structured_tok_flags_[i] = 1;
+            }
             for (unsigned char ch : piece) {
                 // Track numbered table item tags [1]..[60] (e.g. "[8] Olej silnikowy" <-> "[8] Olio motore SAE 5W-30")
                 if (ch == '[') {
@@ -116,7 +138,10 @@ public:
         int window_toks = 160,
         int max_total_tokens = 1024,
         double min_score = 4.5,
-        int min_gap_tokens = -1) const {
+        int min_gap_tokens = -1,
+        const std::string &doc_label = "",
+        const std::unordered_map<std::string, int> *global_df = nullptr,
+        int global_n_windows = 0) const {
         UserEngramInjectResult res;
         if (!ready() || max_chunks <= 0 || window_toks <= 0 || max_total_tokens <= 0) return res;
 
@@ -174,17 +199,19 @@ public:
             ++term_id;
             const QTerm &qt = kv.second;
 
-            auto score_positions = [&](const std::vector<int> &positions, double match_scale, bool is_exact) {
+            auto score_positions = [&](const std::vector<int> &positions, double match_scale, bool is_exact, const std::string &term_key) {
                 if (positions.empty()) return;
-                // Count unique coarse document windows (doc_freq) for accurate IDF weighting
-                int doc_freq = 0;
-                int last_w = -1;
-                for (int pos : positions) {
-                    const int w = pos / 128;
-                    if (w != last_w) { ++doc_freq; last_w = w; }
+                // Use library-wide IDF when available so rare terms in small `session_notes` keep full IDF weight!
+                const int local_df = count_doc_windows(positions);
+                int eff_df = local_df;
+                int eff_nw = n_windows_;
+                if (global_df && global_n_windows > n_windows_) {
+                    eff_nw = global_n_windows;
+                    auto it_g = global_df->find(term_key);
+                    if (it_g != global_df->end()) eff_df = std::max(local_df, it_g->second);
                 }
-                if (!qt.is_code && doc_freq > std::max(8, n_windows_ * 3 / 5)) return;
-                const double idf = std::log(1.0 + static_cast<double>(n_windows_) / (1.0 + static_cast<double>(doc_freq)));
+                if (!qt.is_code && eff_df > std::max(8, eff_nw * 3 / 5)) return;
+                const double idf = std::log(1.0 + static_cast<double>(eff_nw) / (1.0 + static_cast<double>(eff_df)));
                 const bool is_specific = qt.is_code || (is_exact && idf >= 2.2);
                 const double contrib = qt.weight * match_scale * idf;
                 if (contrib <= 0.0) return;
@@ -208,11 +235,11 @@ public:
 
             auto it_exact = postings_.find(qt.word);
             if (it_exact != postings_.end()) {
-                score_positions(it_exact->second, 1.0, true);
+                score_positions(it_exact->second, 1.0, true, qt.word);
             } else if (!qt.stem.empty()) {
                 auto it_stem = stem_postings_.find(qt.stem);
                 if (it_stem != stem_postings_.end()) {
-                    score_positions(it_stem->second, 0.72, false);
+                    score_positions(it_stem->second, 0.72, false, qt.word);
                 }
             }
 
@@ -224,13 +251,13 @@ public:
                 if (syn == qt.word) continue;
                 auto it_syn = postings_.find(syn);
                 if (it_syn != postings_.end()) {
-                    score_positions(it_syn->second, 0.85, true);
+                    score_positions(it_syn->second, 0.85, true, syn);
                 } else {
                     const std::string sstem = utf8_stem_prefix(syn, 5);
                     if (!sstem.empty()) {
                         auto it_sstem = stem_postings_.find(sstem);
                         if (it_sstem != stem_postings_.end()) {
-                            score_positions(it_sstem->second, 0.65, false);
+                            score_positions(it_sstem->second, 0.65, false, syn);
                         }
                     }
                 }
@@ -291,6 +318,18 @@ public:
             }
         }
 
+        // Subtle structural boost (1.12x) for bins containing table rows ('|'), page headers, or live notes
+        for (int b = 0; b < n_bins; ++b) {
+            if (bin_score[static_cast<std::size_t>(b)] <= 0.0) continue;
+            const int lo = b * stride;
+            const int hi = std::min(n_toks, lo + stride);
+            bool has_struct = false;
+            for (int p = lo; p < hi; ++p) {
+                if (structured_tok_flags_[static_cast<std::size_t>(p)]) { has_struct = true; break; }
+            }
+            if (has_struct) bin_score[static_cast<std::size_t>(b)] *= 1.12;
+        }
+
         // Collect candidate bins passing strict IDF threshold (`score >= min_score` AND >= 1 specific term;
         // non-code windows also require >= 2 distinct matched terms AND >= 40% coverage of current query terms
         // so long unrelated C++/coding prompts with 2 accidental common words never trigger injection!)
@@ -313,37 +352,77 @@ public:
 
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
 
-        // Select up to `eff_chunks` diversified, strictly non-overlapping ASYMMETRIC windows (20% pre / 80% post):
-        // Enforce minimum gap `eff_gap` between windows so chunks cover distinct sections (e.g. spec table + maintenance + legend)!
+        // Select up to `eff_chunks` diversified, strictly non-overlapping ASYMMETRIC windows (20% pre / 80% post),
+        // snapped to line boundaries so table rows are never sliced mid-value!
         const int pre_toks = eff_win / 5;
         const int eff_gap = (min_gap_tokens >= 0) ? min_gap_tokens : eff_win;
-        std::vector<std::pair<int, int>> chosen_ranges;
+        struct ChosenWin {
+            int start;
+            int end;
+            int anchor;
+        };
+        std::vector<ChosenWin> chosen_ranges;
         for (const auto &c : cands) {
             if (static_cast<int>(chosen_ranges.size()) >= eff_chunks) break;
             const int anchor = std::min(n_toks - 1, c.bin * stride);
-            const int start = std::max(0, anchor - pre_toks);
-            const int end   = std::min(n_toks, start + eff_win);
+            int start = std::max(0, anchor - pre_toks);
+            int end   = std::min(n_toks, start + eff_win);
+            // Snap start backward (up to 24 tokens) to previous line break so table rows stay intact
+            for (int back = 0; back < 24 && start > 0; ++back) {
+                if (newline_tok_flags_[static_cast<std::size_t>(start - 1)]) break;
+                --start;
+            }
+            // Snap end forward (up to 24 tokens, staying within eff_win + 24) to finish the current table row
+            for (int fwd = 0; fwd < 24 && end < n_toks; ++fwd) {
+                if (newline_tok_flags_[static_cast<std::size_t>(end - 1)]) break;
+                ++end;
+            }
+            if (end - start > eff_win) end = start + eff_win;
             bool too_close = false;
             for (const auto &r : chosen_ranges) {
-                if (start < r.second + eff_gap && end + eff_gap > r.first) {
+                if (start < r.end + eff_gap && end + eff_gap > r.start) {
                     too_close = true;
                     break;
                 }
             }
             if (too_close) continue;
-            chosen_ranges.push_back({start, end});
+            chosen_ranges.push_back({start, end, anchor});
             if (res.top_score < c.score) res.top_score = c.score;
         }
         if (chosen_ranges.empty()) return res;
 
-        // Decode selected ranges in document order into a clean context block
-        std::sort(chosen_ranges.begin(), chosen_ranges.end());
+        // Helper: find nearest `[Str. N]` page marker at or before `anchor_pos` (within 1500 tokens)
+        auto find_page_tag = [&](int anchor_pos) -> std::string {
+            const int scan_lo = std::max(0, anchor_pos - 1500);
+            std::string tail;
+            tail.reserve(2048);
+            for (int p = scan_lo; p < std::min(n_toks, anchor_pos + 32); ++p) {
+                tail += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
+            }
+            const std::size_t k = tail.rfind("[Str. ");
+            if (k == std::string::npos) return "";
+            const std::size_t cl = tail.find(']', k);
+            if (cl == std::string::npos || cl - k > 16) return "";
+            return tail.substr(k + 1, cl - k - 1); // e.g. "Str. 14"
+        };
+
+        // Decode selected ranges in document order into a clean context block with optional source/page tag
+        std::sort(chosen_ranges.begin(), chosen_ranges.end(),
+                  [](const ChosenWin &a, const ChosenWin &b) { return a.start < b.start; });
         std::string out = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
         int tot_toks = 0;
         for (std::size_t ci = 0; ci < chosen_ranges.size(); ++ci) {
             if (ci > 0) out += "\n---\n";
-            const int s = chosen_ranges[ci].first;
-            const int e = chosen_ranges[ci].second;
+            const int s = chosen_ranges[ci].start;
+            const int e = chosen_ranges[ci].end;
+            const std::string pg = find_page_tag(chosen_ranges[ci].anchor);
+            if (!doc_label.empty() || !pg.empty()) {
+                out += "[Źródło: ";
+                if (!doc_label.empty()) out += doc_label;
+                if (!doc_label.empty() && !pg.empty()) out += " | ";
+                if (!pg.empty()) out += pg;
+                out += "]\n";
+            }
             tot_toks += (e - s);
             for (int p = s; p < e; ++p) {
                 out += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
@@ -470,6 +549,8 @@ private:
     }
 
     std::vector<int32_t> sam_tokens_;
+    std::vector<uint8_t> newline_tok_flags_;
+    std::vector<uint8_t> structured_tok_flags_;
     std::unordered_map<std::string, std::vector<int>> postings_;
     std::unordered_map<std::string, std::vector<int>> stem_postings_;
     std::unordered_map<int, std::vector<int>> bracket_postings_;

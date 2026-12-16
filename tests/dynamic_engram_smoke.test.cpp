@@ -1,6 +1,7 @@
 #include "qwen4_suffix_spec.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
+#include "user_engram_ingest_v2.hpp"
 #include "user_engram_library.hpp"
 
 #include <cassert>
@@ -263,6 +264,7 @@ int main() {
     // 7) Multi-document UserEngramLibrary (--user-engram-dir): AUTO routing + live PINNED/OFF switching
     const std::string lib_dir = "/tmp/ue_lib_smoke";
     std::error_code ec;
+    std::filesystem::remove_all(lib_dir, ec);
     std::filesystem::create_directories(lib_dir, ec);
     const std::string doc1_path = lib_dir + "/stiga_3256p.engram_delta";
     const std::string doc2_path = lib_dir + "/serwer_n100.engram_delta";
@@ -308,7 +310,78 @@ int main() {
     assert(lib.route_query("WireGuard VLAN-404", {}, dec).doc_idx == -1);
     lib.set_auto();
     assert(lib.mode == UserEngramLibMode::AUTO);
-    std::printf("[7/7] Multi-doc UserEngramLibrary (AUTO routing + live pin/off/auto) OK: stiga_3256p <-> serwer_n100\n");
+    std::printf("[7/9] Multi-doc UserEngramLibrary (AUTO routing + live pin/off/auto) OK: stiga_3256p <-> serwer_n100\n");
+
+    // 8) Stage 3: --ingest v2 structure-aware PDF preprocessor (page tags [Str. N] + intact table rows)
+    std::string raw_pdf =
+        "INSTRUKCJA SERWISOWA POMPY\nWstep ogolny i zasady bezpieczenstwa.\n\f"
+        "ROZDZIAL 2 KONSERWACJA\nPrzeglad okresowy co 6 miesiecy.\n\f"
+        "TABELA PARAMETROW\n"
+        "Parametr          Wartosc          Jednostka\n"
+        "Pompa-X500        Cisnienie-24.5   MPa\n"
+        "Uszczelka-V88     Moment-62        Nm\n";
+    const std::string pre_v2 = structure_aware_preprocess_document(raw_pdf, true);
+    assert(pre_v2.find("[Str. 1]") != std::string::npos);
+    assert(pre_v2.find("[Str. 3]") != std::string::npos);
+    assert(pre_v2.find("Pompa-X500 | Cisnienie-24.5 | MPa") != std::string::npos);
+
+    const std::vector<int32_t> v2_toks = tok.encode(pre_v2);
+    UserEngramBuilder v2_builder(512);
+    for (std::size_t i = 0; i < v2_toks.size(); ++i) {
+        v2_builder.observe_token(v2_toks[i], user_engram_ngram_hash(v2_toks.data(), static_cast<int>(i), -1), ctx_vec.data(), 0.85f);
+    }
+    const std::string v2_path = lib_dir + "/pdf_v2.engram_delta";
+    assert(v2_builder.save_atomic(v2_path, 48, nullptr, &err));
+    assert(lib.add_file(v2_path, dec, &err) >= 0);
+
+    const auto r_v2 = lib.route_query("Jakie cisnienie ma Pompa-X500 i uszczelka V88?", {}, dec, 3, 160, 1024, 4.5, 160);
+    assert(r_v2.doc_idx >= 0 && lib.entries()[static_cast<std::size_t>(r_v2.doc_idx)].name == "pdf_v2");
+    assert(r_v2.inj.formatted_block.find("[Źródło: pdf_v2 | Str. 3]") != std::string::npos);
+    assert(r_v2.inj.formatted_block.find("Pompa-X500 | Cisnienie-24.5 | MPa") != std::string::npos);
+    std::printf("[8/9] Stage 3 (--ingest v2: [Str. N] + intact table rows) OK: found [Źródło: pdf_v2 | Str. 3]\n");
+
+    // 9) Stage 4: Live Session Append (/remember) -> immediate availability + persistence after restart + flat RAM
+    const std::string notes_path = lib_dir + "/session_notes.engram_delta";
+    const double rss_rem0 = read_self_vmrss_mib();
+    const std::vector<int32_t> note_toks = tok.encode("[NOTATKA] Falownik NORD-9900 ma kod serwisowy KOD-7741 oraz limit pradu 12.5 A.\n");
+    assert(append_live_note_to_engram_delta(notes_path, note_toks, ctx_vec.data(), -1, 512, &err));
+    assert(lib.add_file(notes_path, dec, &err) >= 0);
+    const double rss_rem1 = read_self_vmrss_mib();
+    assert(rss_rem1 - rss_rem0 < 16.0);
+
+    // Immediate recall in active library (no restart!)
+    const auto r_live = lib.route_query("Jaki jest kod serwisowy falownika NORD-9900?", {}, dec, 3, 160, 1024, 4.5, 160);
+    assert(r_live.doc_idx >= 0 && r_live.inj.formatted_block.find("KOD-7741") != std::string::npos);
+    assert(r_live.inj.formatted_block.find("12.5") != std::string::npos);
+
+    // Persistence check: fresh UserEngramLibrary simulating full engine restart
+    UserEngramLibrary lib_restarted;
+    assert(lib_restarted.scan_directory(lib_dir, dec) == 4);
+    const auto r_pers = lib_restarted.route_query("Jaki jest kod serwisowy falownika NORD-9900?", {}, dec, 3, 160, 1024, 4.5, 160);
+    assert(r_pers.doc_idx >= 0 && r_pers.inj.formatted_block.find("KOD-7741") != std::string::npos);
+    std::printf("[9/10] Stage 4 (Live Session Append /remember + restart persistence) OK: found KOD-7741 & 12.5 A (VmRSS %.1f -> %.1f MiB)\n",
+                rss_rem0, rss_rem1);
+
+    // 10) AUTO hybrid fusion: large STIGA manual (10K+ tok) + tiny /remember note ("20 Nm", "luz zaworowy 0.15 mm")
+    const std::vector<int32_t> note2_toks = tok.encode(
+        "[NOTATKA] Dla modelu ST 3256 P moment dokrecania swiecy to 20 Nm, a luz zaworowy wynosi 0.15 mm.\n");
+    assert(append_live_note_to_engram_delta(notes_path, note2_toks, ctx_vec.data(), -1, 512, &err));
+    assert(lib_restarted.add_file(notes_path, dec, &err) >= 0);
+
+    const auto r_fuse = lib_restarted.route_query(
+        "Jaki jest moment dokrecania swiecy i luz zaworowy w ST 3256 P?", {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(r_fuse.doc_idx >= 0);
+    assert(r_fuse.inj.num_chunks >= 2 && r_fuse.inj.num_chunks <= 3);
+    assert(r_fuse.inj.formatted_block.find("[Źródło: session_notes]") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("20 Nm") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("0.15 mm") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("[Źródło: stiga_3256p]") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("F7RTC") != std::string::npos);
+    // Unrelated C++ query still injects 0 chunks even with session_notes active
+    const auto r_cpp_after = lib_restarted.route_query(q_cpp, {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(r_cpp_after.doc_idx == -1 && r_cpp_after.inj.num_chunks == 0);
+    std::printf("[10/10] AUTO hybrid fusion (session_notes + stiga_3256p, global IDF) OK: found 20 Nm, 0.15 mm & F7RTC (%d chunks)\n",
+                r_fuse.inj.num_chunks);
 
     std::filesystem::remove(delta_path, ec);
     std::filesystem::remove_all(lib_dir, ec);
