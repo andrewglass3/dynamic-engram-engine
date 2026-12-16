@@ -14,7 +14,7 @@ exec "${ROOT_DIR}/build/dynamic_engram_cli" \
   --threads 3 \
   --max-seq 16384 \
   --moe-top-p 1.00 \
-  --temp 0.45 \
+  --temp 0.25 \
   --repeat-penalty 1.05 \
   --presence-penalty 0.0 \
   --gen 2048 \

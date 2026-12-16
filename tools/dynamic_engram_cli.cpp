@@ -1,5 +1,6 @@
 #include "cli_line_editor.hpp"
 #include "cli_tui_renderer.hpp"
+#include "qwen4_cross_session_sam.hpp"
 #include "qwen4_hot_profile.hpp"
 #include "qwen4_moe_runtime.hpp"
 #include "qwen4_sam_seed.hpp"
@@ -453,6 +454,13 @@ int main(int argc, char **argv) {
         }
     }
     const std::vector<int32_t> sam_seed_tokens = use_suffix_spec ? gguf.encode(qwen4_sam_seed_corpus()) : std::vector<int32_t>{};
+    const std::string cross_sam_path = default_cross_sam_path();
+    CrossSessionSamCorpus cross_sam;
+    if (use_suffix_spec && cross_sam.load(cross_sam_path, static_cast<uint32_t>(rt.vocab_size)) && !json_chat) {
+        std::fprintf(stderr, "[CROSS-SAM] Loaded %zu cross-session SAM tokens (%.1f KiB)\n",
+                     cross_sam.tokens.size(), static_cast<double>(cross_sam.tokens.size() * sizeof(int32_t)) / 1024.0);
+    }
+    std::vector<int32_t> active_ue_sam_tokens;
 
     // Shared streaming O(1)-RAM document ingest helper (used by --ingest, inbox auto-ingest, and live /ingest)
     struct IngestSummary {
@@ -864,8 +872,11 @@ int main(int argc, char **argv) {
         n100_tui::ThinkBlockPrinter think_printer(pal);
         n100_tui::StreamingMarkdownPrinter md_printer(pal);
 
+        std::vector<int32_t> turn_gen_tokens;
+        turn_gen_tokens.reserve(static_cast<std::size_t>(std::min(max_gen, 512)));
         auto emit_piece = [&](int32_t tok) {
             std::string piece = gguf.decode_token(tok);
+            if (tok != im_end_id && tok != gguf.eos_id) turn_gen_tokens.push_back(tok);
             assistant_history.push_back(tok);
             if (assistant_history.size() > PENALTY_WINDOW) assistant_history.erase(assistant_history.begin());
 
@@ -1080,10 +1091,11 @@ int main(int argc, char **argv) {
                 int B_verify = 1;
                 const int max_b_allowed = std::min({Qwen4MoeRuntime::MAX_VB, max_seq - 1 - pos, max_gen - gen + 1});
 
-                // 0) Wave 9A SAM-First Bypass: if suffix matches >= 4 tokens in history, SKIP MTP/DFlash2!
+                // 0) Wave 9A / Exp #6 Cross-Session & Engram-Seeded SAM-First Bypass:
+                //    Searches active history -> active UE-ctx (min_match=3) -> .engram_delta -> cross-session -> static seed!
                 bool sam_bypass = false;
                 if (use_suffix_spec && max_b_allowed >= 2 &&
-                    pos >= 8 && static_cast<int>(rt.token_history.size()) >= pos) {
+                    pos >= 3 && static_cast<int>(rt.token_history.size()) >= pos) {
                     int32_t q_tail[16];
                     int qlen = 0;
                     const int take_hist = std::min(11, pos);
@@ -1092,18 +1104,14 @@ int main(int argc, char **argv) {
                     const int max_ext = std::min(max_b_allowed - 1, 5); // K_SAM <= 5 -> B <= 6
                     int32_t suf_out[Qwen4MoeRuntime::MAX_SNAPS];
                     int match_len = 0;
-                    int n_suf = qwen4_suffix_lookup(rt.token_history.data(), pos, q_tail, qlen, max_ext, suf_out, 4, 12, &match_len);
-                    if (n_suf == 0 && rt.user_engram_enabled && !rt.user_engram_io.sam_tokens.empty()) {
-                        n_suf = qwen4_suffix_lookup(rt.user_engram_io.sam_tokens.data(), static_cast<int>(rt.user_engram_io.sam_tokens.size()),
-                                                    q_tail, qlen, max_ext, suf_out, 4, 12, &match_len);
-                    }
-                    if (n_suf == 0 && !sam_seed_tokens.empty()) {
-                        n_suf = qwen4_suffix_lookup(sam_seed_tokens.data(), static_cast<int>(sam_seed_tokens.size()),
-                                                    q_tail, qlen, max_ext, suf_out, 4, 12, &match_len);
-                    }
-                    // Wave 9.1 EVICT: cap suffix draft length by match confidence (4->2, 5..6->3, >=7->5) to avoid wasted verifies!
+                    static const std::vector<int32_t> EMPTY_SAM;
+                    const auto &ue_pool = rt.user_engram_enabled ? rt.user_engram_io.sam_tokens : EMPTY_SAM;
+                    int n_suf = qwen4_multi_source_sam_lookup(
+                        rt.token_history.data(), pos, active_ue_sam_tokens, ue_pool,
+                        cross_sam.tokens, sam_seed_tokens, q_tail, qlen, max_ext, suf_out, &match_len);
+                    // Exp #6 EVICT: scale suffix draft length by match confidence (3->2, 4->3, 5->4, >=6->5 -> B=6!)
                     if (n_suf > 0) {
-                        const int evict_cap = (match_len <= 4) ? 2 : (match_len <= 6 ? 3 : 5);
+                        const int evict_cap = (match_len <= 3) ? 2 : (match_len <= 4 ? 3 : (match_len <= 5 ? 4 : 5));
                         n_suf = std::min(n_suf, evict_cap);
                         sam_bypass = true;
                         // Queue (last_trunk_h, next_tok) at pos-1 for blk.40 catch-up on next non-SAM step!
@@ -1332,6 +1340,9 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (use_suffix_spec && !turn_gen_tokens.empty()) {
+            cross_sam.append_turn(turn_gen_tokens, last_answer_text, im_end_id);
+        }
         g_in_gen = 0;
         if (chat_mode && !json_chat) {
             if (in_think) think_printer.finish(think_view);
@@ -1577,6 +1588,7 @@ int main(int argc, char **argv) {
         last_qsa_lazy_saved = 0;
         out_on_after_prefill = nullptr;
         out_toks.clear();
+        active_ue_sam_tokens.clear();
 
         auto encode_plain = [&](const std::string &pre_full) {
             if (want_surprise) {
@@ -1621,6 +1633,7 @@ int main(int argc, char **argv) {
             cp.qpath = resolve_qsa_kv_path(c.doc_name);
             cp.key   = qsa_kv_hash_key(wrapped);
             cp.toks  = gguf.encode(wrapped);
+            active_ue_sam_tokens.insert(active_ue_sam_tokens.end(), cp.toks.begin(), cp.toks.end());
             total_chunk_toks += static_cast<int>(cp.toks.size());
             if (!cp.toks.empty() && qsa_kv_load_chunk(cp.qpath, cp.key, static_cast<int>(cp.toks.size()), v_sz, n_gqa, cp.blk)) {
                 cp.hit = true;
@@ -2432,6 +2445,7 @@ int main(int argc, char **argv) {
             transcript.push_back({line, last_answer_text});
         }
         save_hot_expert_profile(rt, hot_profile_path);
+        if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
     } else {
         if (prompt.empty()) prompt = "Jaka jest stolica województwa świętokrzyskiego i łódzkiego? Odpowiedz krótko po polsku.";
         int pos = 0;
@@ -2467,6 +2481,7 @@ int main(int argc, char **argv) {
         std::printf(") | Generating up to %d tokens...\n--- OUTPUT START ---\n", max_gen);
         run_turn(toks, pos, true, want_surprise ? &surprise_slice : nullptr, on_after_prefill);
         if (want_surprise) try_auto_learn_fact(prompt, surprise_slice);
+        if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
         std::printf("--- OUTPUT END ---\n");
     }
     if (rt.probe_teal && rt.teal_rows > 0) {

@@ -1,3 +1,4 @@
+#include "qwen4_cross_session_sam.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_suffix_spec.hpp"
 #include "user_engram_context.hpp"
@@ -669,7 +670,45 @@ int main() {
         // Verify UserEngramInjectResult exposes per-chunk doc_name metadata
         assert(!r_fuse.inj.chunks.empty());
         assert(r_fuse.inj.chunks.size() == static_cast<std::size_t>(r_fuse.inj.num_chunks));
-        std::printf("[16/16] Zero-Prefill QSA KV-Splice (.qsa_kv append/seek-load, version guard, chunk meta) OK\n");
+        std::printf("[16/17] Zero-Prefill QSA KV-Splice (.qsa_kv append/seek-load, version guard, chunk meta) OK\n");
+    }
+
+    // 17. Experiment #6: Cross-Session & Engram-Seeded SAM (persistence, secret guard, active UE min_match=3)
+    {
+        const std::string csam_path = lib_dir + "/cross_sam_test.bin";
+        CrossSessionSamCorpus csam;
+        // Secret turn must be blocked
+        csam.append_turn({10, 11, 12, 13, 14, 15, 16, 17, 18}, "Moje haslo to Tajne1234", 2);
+        assert(csam.tokens.empty() && !csam.dirty);
+
+        // Normal accepted turn -> stored & persisted atomically on exit
+        const std::vector<int32_t> turn1 = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109};
+        csam.append_turn(turn1, "Zalecany olej SAE 5W-30 do modelu ST 3256 P.", 2);
+        assert(csam.dirty && csam.tokens.size() == turn1.size());
+        assert(csam.save_if_dirty(csam_path, 248320U));
+        assert(!csam.dirty);
+
+        CrossSessionSamCorpus csam_reloaded;
+        assert(!csam_reloaded.load(csam_path, 248321U)); // wrong vocab rejected
+        assert(csam_reloaded.load(csam_path, 248320U));
+        assert(csam_reloaded.tokens == turn1);
+
+        // Multi-source lookup: active UE-ctx hits at min_match=3 even with empty token_history (QSA-splice!)
+        const std::vector<int32_t> active_ue = {500, 501, 502, 503, 504, 505, 506};
+        const std::vector<int32_t> empty_v;
+        const int32_t q_ue[3] = {500, 501, 502};
+        int32_t out_s[5]{};
+        int mlen = 0, src_id = 0;
+        const int n1 = qwen4_multi_source_sam_lookup(nullptr, 0, active_ue, empty_v, csam_reloaded.tokens, empty_v,
+                                                     q_ue, 3, 5, out_s, &mlen, &src_id);
+        assert(n1 == 4 && mlen == 3 && src_id == 2 && out_s[0] == 503 && out_s[3] == 506);
+
+        // Multi-source lookup: cross-session corpus hits at min_match=4 (src_id == 4)
+        const int32_t q_cs[4] = {101, 102, 103, 104};
+        const int n2 = qwen4_multi_source_sam_lookup(nullptr, 0, empty_v, empty_v, csam_reloaded.tokens, empty_v,
+                                                     q_cs, 4, 5, out_s, &mlen, &src_id);
+        assert(n2 == 5 && mlen == 4 && src_id == 4 && out_s[0] == 105 && out_s[4] == 109);
+        std::printf("[17/17] Experiment #6 Cross-Session & Engram-Seeded SAM OK (persist, secret guard, UE m=3, cross m=4)\n");
     }
 
     std::filesystem::remove(delta_path, ec);
