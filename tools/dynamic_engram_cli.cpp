@@ -6,6 +6,7 @@
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_ingest_v2.hpp"
+#include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
 
 #include <algorithm>
@@ -320,9 +321,9 @@ int main(int argc, char **argv) {
     int ingest_overlap = 48;
     uint32_t engram_buckets = 4096;
     float user_engram_gate = 0.30f;
-    int ue_inject_chunks = 3;
-    int ue_chunk_toks = 160;
-    int ue_max_ctx = 1024;
+    int ue_inject_chunks = 2;
+    int ue_chunk_toks = 180;
+    int ue_max_ctx = 420;
     double ue_min_score = 4.5;
     int ue_min_gap = -1;
     bool pdf_layout = true;
@@ -480,18 +481,33 @@ int main(int argc, char **argv) {
     }
     const std::vector<int32_t> sam_seed_tokens = use_suffix_spec ? gguf.encode(qwen4_sam_seed_corpus()) : std::vector<int32_t>{};
 
-    // Dynamic User-Engram: Streaming O(1)-RAM document ingest mode (--ingest -> --save-engram)
-    if (!ingest_path.empty()) {
-        if (save_engram_path.empty()) save_engram_path = ingest_path + ".engram_delta";
+    // Shared streaming O(1)-RAM document ingest helper (used by --ingest, inbox auto-ingest, and live /ingest)
+    struct IngestSummary {
+        std::size_t out_bytes = 0;
+        uint64_t tokens_ingested = 0;
+        uint32_t n_entries = 0;
+        uint32_t n_buckets = 0;
+        std::size_t sam_tokens = 0;
+        float avg_surprise = 0.0f;
+        double elapsed_ms = 0.0;
+        double rss_before = 0.0;
+        double rss_after = 0.0;
+    };
+    auto run_ingest_document = [&](const std::string &src_path, const std::string &dst_path,
+                                   IngestSummary *sum_out, std::string *err_out) -> bool {
         std::string doc_text, doc_err;
-        if (!load_document_text_file(ingest_path, doc_text, pdf_layout, &doc_err)) {
-            std::fprintf(stderr, "[INGEST-ERR] %s\n", doc_err.c_str());
-            return 1;
+        if (!load_document_text_file(src_path, doc_text, pdf_layout, &doc_err)) {
+            if (err_out) *err_out = doc_err;
+            return false;
         }
         const std::vector<int32_t> doc_toks = gguf.encode(doc_text);
+        if (doc_toks.empty()) {
+            if (err_out) *err_out = "Empty document after text extraction: " + src_path;
+            return false;
+        }
         const double rss_before = read_vmrss_mib();
         std::fprintf(stderr, "[USER-ENGRAM INGEST] File=%s (%zu B -> %zu tokens) | B=256 overlap=%d | buckets=%u | VmRSS_before=%.1f MiB\n",
-                     ingest_path.c_str(), doc_text.size(), doc_toks.size(), ingest_overlap, engram_buckets, rss_before);
+                     src_path.c_str(), doc_text.size(), doc_toks.size(), ingest_overlap, engram_buckets, rss_before);
         UserEngramBuilder builder(engram_buckets);
         const double ti0 = Qwen4MoeRuntime::now_ms();
         auto ingest_prog = [](int done, int total, double elapsed_ms) {
@@ -505,17 +521,43 @@ int main(int argc, char **argv) {
         const double rss_after = read_vmrss_mib();
         std::size_t out_bytes = 0;
         std::string save_err;
-        if (!builder.save_atomic(save_engram_path, static_cast<uint32_t>(ingest_overlap), &out_bytes, &save_err)) {
-            std::fprintf(stderr, "[INGEST-ERR] %s\n", save_err.c_str());
+        std::error_code ec;
+        const auto parent_dir = std::filesystem::path(dst_path).parent_path();
+        if (!parent_dir.empty()) std::filesystem::create_directories(parent_dir, ec);
+        if (!builder.save_atomic(dst_path, static_cast<uint32_t>(ingest_overlap), &out_bytes, &save_err)) {
+            if (err_out) *err_out = save_err;
+            return false;
+        }
+        if (sum_out) {
+            sum_out->out_bytes = out_bytes;
+            sum_out->tokens_ingested = builder.tokens_ingested();
+            sum_out->n_entries = builder.n_entries();
+            sum_out->n_buckets = builder.n_buckets();
+            sum_out->sam_tokens = builder.sam_size();
+            sum_out->avg_surprise = builder.avg_surprise();
+            sum_out->elapsed_ms = ti_ms;
+            sum_out->rss_before = rss_before;
+            sum_out->rss_after = rss_after;
+        }
+        return true;
+    };
+
+    // Dynamic User-Engram: Streaming O(1)-RAM document ingest mode (--ingest -> --save-engram)
+    if (!ingest_path.empty()) {
+        if (save_engram_path.empty()) save_engram_path = ingest_path + ".engram_delta";
+        IngestSummary isum{};
+        std::string ierr;
+        if (!run_ingest_document(ingest_path, save_engram_path, &isum, &ierr)) {
+            std::fprintf(stderr, "[INGEST-ERR] %s\n", ierr.c_str());
             return 1;
         }
         std::printf("[USER-ENGRAM SAVED] path=%s | size=%.2f MiB | tokens=%llu | entries=%u/%u | sam_tokens=%zu | avg_surprise=%.3f | time=%.2f s (%.1f tok/s) | VmRSS=%.1f -> %.1f MiB\n",
-                    save_engram_path.c_str(), static_cast<double>(out_bytes) / (1024.0 * 1024.0),
-                    static_cast<unsigned long long>(builder.tokens_ingested()),
-                    builder.n_entries(), builder.n_buckets(), builder.sam_size(),
-                    builder.avg_surprise(), ti_ms / 1e3,
-                    1000.0 * static_cast<double>(doc_toks.size()) / std::max(ti_ms, 1.0),
-                    rss_before, rss_after);
+                    save_engram_path.c_str(), static_cast<double>(isum.out_bytes) / (1024.0 * 1024.0),
+                    static_cast<unsigned long long>(isum.tokens_ingested),
+                    isum.n_entries, isum.n_buckets, isum.sam_tokens,
+                    isum.avg_surprise, isum.elapsed_ms / 1e3,
+                    1000.0 * static_cast<double>(isum.tokens_ingested) / std::max(isum.elapsed_ms, 1.0),
+                    isum.rss_before, isum.rss_after);
         return 0;
     }
 
@@ -539,9 +581,33 @@ int main(int argc, char **argv) {
     };
 
     if (!user_engram_dir.empty()) {
-        std::string dpath = user_engram_dir;
-        if (!dpath.empty() && dpath[0] == '~') {
-            if (const char *home = std::getenv("HOME")) dpath = std::string(home) + dpath.substr(1);
+        std::string dpath = expand_and_unquote_path(user_engram_dir);
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(dpath) / "inbox", ec);
+        // Zero-friction inbox auto-ingest: compile any new .pdf/.txt/.md dropped into <dir>/inbox/
+        const auto inbox_files = scan_inbox_documents(dpath);
+        if (!inbox_files.empty()) {
+            int n_inbox_ok = 0;
+            for (const std::string &src_file : inbox_files) {
+                const std::string stem = sanitize_engram_stem(std::filesystem::path(src_file).stem().string());
+                const std::string dst_file = (std::filesystem::path(dpath) / (stem + ".engram_delta")).string();
+                IngestSummary isum{};
+                std::string ierr;
+                if (run_ingest_document(src_file, dst_file, &isum, &ierr)) {
+                    std::string arch_path, aerr;
+                    archive_inbox_document(src_file, (std::filesystem::path(dpath) / "inbox").string(), &arch_path, &aerr);
+                    ++n_inbox_ok;
+                    if (!json_chat) {
+                        std::fprintf(stderr, "[USER-ENGRAM-INBOX] Compiled %s -> %s.engram_delta (%.2f MiB, %zu SAM tok, %.1f s)\n",
+                                     std::filesystem::path(src_file).filename().c_str(), stem.c_str(),
+                                     static_cast<double>(isum.out_bytes) / (1024.0 * 1024.0),
+                                     isum.sam_tokens, isum.elapsed_ms / 1e3);
+                    }
+                } else {
+                    std::fprintf(stderr, "[USER-ENGRAM-INBOX WARN] %s: %s\n", src_file.c_str(), ierr.c_str());
+                }
+            }
+            if (n_inbox_ok > 0) rt.reset_state();
         }
         const int n_dir = ue_lib.scan_directory(dpath, decode_tok_fn);
         if (!json_chat) {
@@ -1410,9 +1476,60 @@ int main(int argc, char **argv) {
         }
     };
 
+    // Persistent NVMe cache for system_prompt prefix (~20 ms load instead of ~7-9 s prefill on every start / /reset)
+    auto load_or_build_sysprompt_cache = [&](int &pos_ref, bool &sys_primed_ref, bool quiet) -> bool {
+        sys_primed_ref = false;
+        if (system_prompt.empty() || native_mode) return false;
+        const std::string sys_prefix = "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        const std::vector<int32_t> sys_toks = gguf.encode(sys_prefix);
+        if (sys_toks.empty() || static_cast<int>(sys_toks.size()) >= max_seq - 64) return false;
+
+        const std::string key = sys_prefix + "|seq=" + std::to_string(max_seq) +
+                                "|q4hc=" + (use_q4_hc ? "1" : "0") +
+                                "|mtp=" + (rt.mtp.loaded ? "1" : "0") +
+                                "|df2=" + (rt.dflash2.loaded ? "1" : "0");
+        const std::string spath = resolve_session_state_path("sysprompt_" + fnv1a_64_hex(key));
+        std::error_code ec;
+        if (std::filesystem::exists(spath, ec)) {
+            int loaded_pos = 0;
+            std::size_t nbytes = 0;
+            std::string lerr;
+            const double tl0 = Qwen4MoeRuntime::now_ms();
+            if (load_qwen4_session_state(rt, spath, loaded_pos, &nbytes, &lerr) &&
+                loaded_pos == static_cast<int>(sys_toks.size())) {
+                pos_ref = loaded_pos;
+                sys_primed_ref = true;
+                if (!quiet) {
+                    std::fprintf(stderr, "[SYSPROMPT-CACHE] Loaded %d tok from NVMe in %.1f ms (%.1f MiB)\n",
+                                 loaded_pos, Qwen4MoeRuntime::now_ms() - tl0,
+                                 static_cast<double>(nbytes) / (1024.0 * 1024.0));
+                }
+                return true;
+            }
+        }
+        // Build once and save atomically to NVMe (~5-7 s first time, ~20 ms every time after)
+        const bool saved_prof = rt.prefill_prof.enabled;
+        rt.prefill_prof.enabled = false;
+        const double tb0 = Qwen4MoeRuntime::now_ms();
+        rt.prefill_tokens(sys_toks.data(), static_cast<int>(sys_toks.size()), 0, false, nullptr);
+        rt.prefill_prof.enabled = saved_prof;
+        pos_ref = static_cast<int>(sys_toks.size());
+        sys_primed_ref = true;
+        std::size_t nbytes = 0;
+        std::string serr;
+        if (save_qwen4_session_state(rt, pos_ref, spath, &nbytes, &serr) && !quiet) {
+            std::fprintf(stderr, "[SYSPROMPT-CACHE] Built & saved %d tok (%.1f MiB in %.2f s) -> %s\n",
+                         pos_ref, static_cast<double>(nbytes) / (1024.0 * 1024.0),
+                         (Qwen4MoeRuntime::now_ms() - tb0) / 1e3,
+                         std::filesystem::path(spath).filename().c_str());
+        }
+        return true;
+    };
+
     if (json_chat) {
         int pos = 0;
         bool first_turn = true;
+        bool sys_primed = false;
         if (!load_state_arg.empty()) {
             const std::string spath = resolve_session_state_path(load_state_arg);
             std::size_t nbytes = 0;
@@ -1420,6 +1537,7 @@ int main(int argc, char **argv) {
             const double ts0 = Qwen4MoeRuntime::now_ms();
             if (load_qwen4_session_state(rt, spath, pos, &nbytes, &err)) {
                 first_turn = (pos == 0);
+                sys_primed = (pos > 0);
                 if (!json_chat) {
                     std::printf("%s[Wczytano sesję %s: ctx %d/%d, %.1f MiB w %.0f ms]%s\n",
                                 C_GRN, spath.c_str(), pos, max_seq,
@@ -1429,6 +1547,8 @@ int main(int argc, char **argv) {
             } else if (!json_chat) {
                 std::printf("%s[Błąd --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
             }
+        } else {
+            load_or_build_sysprompt_cache(pos, sys_primed, false);
         }
         std::string line;
         while (std::getline(std::cin, line)) {
@@ -1506,7 +1626,7 @@ int main(int argc, char **argv) {
 
             std::string turn;
             if (first_turn) {
-                if (!system_prompt.empty()) turn += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+                if (!sys_primed && !system_prompt.empty()) turn += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
                 first_turn = false;
             } else {
                 turn += "<|im_end|>\n";
@@ -1531,7 +1651,9 @@ int main(int argc, char **argv) {
                 "%s│%s  %s/load-state <nazwa>%s    wznów sesję z NVMe bez powtarzania prefillu\n"
                 "%s│%s  %s/states%s                lista zapisanych sesji (~/.cache/n100-sessions/)\n"
                 "%s│%s  %s/engrams%s / %s/engram <x>%s lista i przełączanie .engram_delta (nazwa|auto|off|rescan)\n"
+                "%s│%s  %s/ingest <plik> [nazwa]%s skompiluj PDF/TXT/MD do .engram_delta i dodaj od razu\n"
                 "%s│%s  %s/remember <tekst>%s      zapisz nowe ustalenie/regułę na stałe do .engram_delta (NVMe)\n"
+                "%s│%s  %s/notes [rm <N>|clear]%s  przeglądaj lub usuń zapisane notatki z /remember\n"
                 "%s│%s  %s/status%s / %s/stats%s       stan sprzętu i kontekstu / szczegółowe czasy warstw\n"
                 "%s│%s  %s/reset%s / %s/clear%s / %s/quit%s wyczyść pamięć rozmowy / ekran / wyjdź\n"
                 "%s│%s  %sCtrl+C%s w trakcie odpowiedzi przerywa generowanie • %sCtrl+Shift+V%s wkleja blok\n"
@@ -1550,15 +1672,17 @@ int main(int argc, char **argv) {
                 pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst,
+                pal.border, pal.rst, pal.user, pal.rst,
+                pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.warn, pal.rst, pal.hdr, pal.rst,
                 pal.border, pal.rst);
         };
         if (use_ansi) {
-            std::printf("%s  Wpisz pytanie, wklej blok (%sCtrl+Shift+V%s) lub wpisz %s/help%s • %s/copy%s • %s/states%s • %sCtrl+C%s przerywa\n",
+            std::printf("%s  Wpisz pytanie, wklej blok (%sCtrl+Shift+V%s) lub wpisz %s/help%s • %s/ingest%s • %s/notes%s • %s/engrams%s • %sCtrl+C%s przerywa\n",
                         pal.think, pal.hdr, pal.think, pal.user, pal.think, pal.user, pal.think,
-                        pal.user, pal.think, pal.warn, pal.rst);
+                        pal.user, pal.think, pal.user, pal.think, pal.warn, pal.rst);
         } else {
             std::printf("\nQwen4-35B-A3B (57B z Engram) gotowy! Wpisz pytanie lub /help.\n");
         }
@@ -1579,6 +1703,7 @@ int main(int argc, char **argv) {
 
         int pos = 0;
         bool first_turn = true;
+        bool sys_primed = false;
         if (!load_state_arg.empty()) {
             const std::string spath = resolve_session_state_path(load_state_arg);
             std::size_t nbytes = 0;
@@ -1586,6 +1711,7 @@ int main(int argc, char **argv) {
             const double ts0 = Qwen4MoeRuntime::now_ms();
             if (load_qwen4_session_state(rt, spath, pos, &nbytes, &err)) {
                 first_turn = (pos == 0);
+                sys_primed = (pos > 0);
                 if (!json_chat) {
                     std::printf("%s[Wczytano sesję %s: ctx %d/%d, %.1f MiB w %.0f ms]%s\n",
                                 C_GRN, spath.c_str(), pos, max_seq,
@@ -1595,6 +1721,8 @@ int main(int argc, char **argv) {
             } else if (!json_chat) {
                 std::printf("%s[Błąd --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
             }
+        } else {
+            load_or_build_sysprompt_cache(pos, sys_primed, false);
         }
         std::string line;
         std::vector<std::pair<std::string, std::string>> transcript;
@@ -1746,8 +1874,144 @@ int main(int argc, char **argv) {
                             note_toks.size(), tr_ms, read_vmrss_mib() / 1024.0, pal.rst);
                 continue;
             }
+            if (line == "/ingest" || line.rfind("/ingest ", 0) == 0) {
+                const std::string raw_args = (line.size() > 8) ? line.substr(8) : "";
+                std::string src_file, alias;
+                if (!parse_ingest_command_args(raw_args, src_file, alias)) {
+                    std::printf("%s  [Użycie: /ingest <ścieżka.pdf|.txt|.md> [opcjonalna_nazwa]]%s\n", pal.think, pal.rst);
+                    continue;
+                }
+                std::string out_dir = ue_lib.source_dir;
+                if (out_dir.empty()) {
+                    const char *home = std::getenv("HOME");
+                    out_dir = home ? (std::filesystem::path(home) / "engrams").string() : "/tmp/n100-engrams";
+                    ue_lib.source_dir = out_dir;
+                }
+                const std::string stem = alias.empty()
+                    ? sanitize_engram_stem(std::filesystem::path(src_file).stem().string())
+                    : alias;
+                const std::string dst_file = (std::filesystem::path(out_dir) / (stem + ".engram_delta")).string();
+
+                IngestSummary isum{};
+                std::string ierr;
+                if (!run_ingest_document(src_file, dst_file, &isum, &ierr)) {
+                    std::printf("%s  [Błąd /ingest: %s]%s\n", pal.err, ierr.c_str(), pal.rst);
+                    continue;
+                }
+                // Live ingest reuses iGPU/DeltaNet buffers -> reset chat KV/DeltaNet cleanly and re-prime system prompt
+                rt.reset_state();
+                pos = 0;
+                first_turn = true;
+                sys_primed = false;
+                transcript.clear();
+                assistant_history.clear();
+                load_or_build_sysprompt_cache(pos, sys_primed, true);
+
+                std::string lerr;
+                const int idx = ue_lib.add_file(dst_file, decode_tok_fn, &lerr);
+                if (idx < 0) {
+                    std::printf("%s  [Zapisano, ale błąd ładowania: %s]%s\n", pal.err, lerr.c_str(), pal.rst);
+                    continue;
+                }
+                if (ue_lib.mode == UserEngramLibMode::OFF) ue_lib.set_auto();
+                ue_lib.active_io_idx = -1;
+                sync_active_user_engram(idx);
+                std::printf("%s  ✓ Dodano %s.engram_delta (%.2f MiB · %u/%u wpisów · %zu SAM tok · %.1f s · VmRSS %.2f GiB) — aktywne w trybie AUTO (kontekst czatu zresetowany)%s\n",
+                            pal.ok, stem.c_str(),
+                            static_cast<double>(isum.out_bytes) / (1024.0 * 1024.0),
+                            isum.n_entries, isum.n_buckets, isum.sam_tokens,
+                            isum.elapsed_ms / 1e3, read_vmrss_mib() / 1024.0, pal.rst);
+                continue;
+            }
+            if (line == "/notes" || line.rfind("/notes ", 0) == 0) {
+                std::string arg = (line.size() > 7) ? line.substr(7) : "";
+                while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.erase(arg.begin());
+                std::string notes_path;
+                if (!ue_lib.source_dir.empty()) {
+                    notes_path = (std::filesystem::path(ue_lib.source_dir) / "session_notes.engram_delta").string();
+                } else {
+                    const char *home = std::getenv("HOME");
+                    std::filesystem::path dir = home ? (std::filesystem::path(home) / ".cache" / "n100-engrams")
+                                                     : std::filesystem::path("/tmp/n100-engrams");
+                    notes_path = (dir / "session_notes.engram_delta").string();
+                }
+
+                auto notes = load_session_notes_from_delta(notes_path, decode_tok_fn);
+                auto embed_note_fn = [&](const std::vector<int32_t> &ntoks, float *out_vec) {
+                    std::memset(out_vec, 0, Qwen4MoeRuntime::D_MODEL * sizeof(float));
+                    const std::size_t te_rb = ggml_row_bytes(rt.tok_embd_type, Qwen4MoeRuntime::D_MODEL);
+                    const float inv_n = 1.0f / static_cast<float>(std::max<std::size_t>(1, ntoks.size()));
+                    for (int32_t tid : ntoks) {
+                        if (tid < 0 || tid >= rt.vocab_size) continue;
+                        alignas(32) float emb[Qwen4MoeRuntime::D_MODEL];
+                        dequant_row_ggml(rt.tok_embd_ptr + static_cast<std::size_t>(tid) * te_rb,
+                                         rt.tok_embd_type, emb, Qwen4MoeRuntime::D_MODEL);
+                        for (int d = 0; d < Qwen4MoeRuntime::D_MODEL; ++d) out_vec[d] += emb[d] * inv_n;
+                    }
+                };
+                auto encode_note_fn = [&](const std::string &s) { return gguf.encode(s); };
+
+                if (arg.empty()) {
+                    if (notes.empty()) {
+                        std::printf("%s  [Brak zapisanych notatek w %s — użyj /remember <tekst>]%s\n",
+                                    pal.think, std::filesystem::path(notes_path).filename().c_str(), pal.rst);
+                    } else {
+                        std::printf("%s  Zapisane notatki (%zu w %s):%s\n",
+                                    pal.hdr, notes.size(), std::filesystem::path(notes_path).filename().c_str(), pal.rst);
+                        for (std::size_t i = 0; i < notes.size(); ++i) {
+                            std::printf("    %s%zu.%s %s\n", pal.user, i + 1, pal.rst, notes[i].c_str());
+                        }
+                        std::printf("%s  (Użyj /notes rm <nr> lub /notes clear aby usunąć)%s\n", pal.think, pal.rst);
+                    }
+                    continue;
+                }
+                if (arg == "clear") {
+                    std::string rerr;
+                    if (!rewrite_session_notes_delta(notes_path, {}, encode_note_fn, embed_note_fn,
+                                                     rt.ple_cfg.eos_token_id, 1024, &rerr)) {
+                        std::printf("%s  [Błąd /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                    } else {
+                        ue_lib.remove_by_path(notes_path);
+                        if (ue_lib.active_io_idx < 0) rt.disable_user_engram();
+                        std::printf("%s  ✓ Wyczyszczono wszystkie notatki sesyjne.%s\n", pal.ok, pal.rst);
+                    }
+                    continue;
+                }
+                if (arg.rfind("rm ", 0) == 0) {
+                    const int num = std::atoi(arg.substr(3).c_str());
+                    if (num < 1 || static_cast<std::size_t>(num) > notes.size()) {
+                        std::printf("%s  [Nieprawidłowy numer notatki: %d (dostępne 1..%zu)]%s\n",
+                                    pal.err, num, notes.size(), pal.rst);
+                        continue;
+                    }
+                    const std::string removed = notes[static_cast<std::size_t>(num - 1)];
+                    notes.erase(notes.begin() + (num - 1));
+                    std::string rerr;
+                    if (!rewrite_session_notes_delta(notes_path, notes, encode_note_fn, embed_note_fn,
+                                                     rt.ple_cfg.eos_token_id, 1024, &rerr)) {
+                        std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                        continue;
+                    }
+                    if (notes.empty()) {
+                        ue_lib.remove_by_path(notes_path);
+                        if (ue_lib.active_io_idx < 0) rt.disable_user_engram();
+                    } else {
+                        const int idx = ue_lib.add_file(notes_path, decode_tok_fn, &rerr);
+                        if (idx >= 0 && (ue_lib.active_io_idx == idx || ue_lib.active_io_idx < 0)) {
+                            ue_lib.active_io_idx = -1;
+                            sync_active_user_engram(idx);
+                        }
+                    }
+                    std::printf("%s  ✓ Usunięto notatkę #%d (pozostało %zu): %s%s\n",
+                                pal.ok, num, notes.size(), removed.c_str(), pal.rst);
+                    continue;
+                }
+                std::printf("%s  [Użycie: /notes | /notes rm <nr> | /notes clear]%s\n", pal.think, pal.rst);
+                continue;
+            }
             if (line == "/reset") {
-                rt.reset_state(); pos = 0; first_turn = true; transcript.clear(); assistant_history.clear();
+                rt.reset_state(); pos = 0; first_turn = true; sys_primed = false; transcript.clear(); assistant_history.clear();
+                load_or_build_sysprompt_cache(pos, sys_primed, true);
                 std::printf("%s[Kontekst i stan DeltaNet/KV wyczyszczony]%s\n", C_YLW, C_RST);
                 continue;
             }
@@ -1919,7 +2183,7 @@ int main(int argc, char **argv) {
 
             std::string turn;
             if (first_turn) {
-                if (!system_prompt.empty()) turn += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+                if (!sys_primed && !system_prompt.empty()) turn += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
                 first_turn = false;
             } else {
                 turn += "<|im_end|>\n";
@@ -1934,6 +2198,10 @@ int main(int argc, char **argv) {
         save_hot_expert_profile(rt, hot_profile_path);
     } else {
         if (prompt.empty()) prompt = "Jaka jest stolica województwa świętokrzyskiego i łódzkiego? Odpowiedz krótko po polsku.";
+        int pos = 0;
+        bool sys_primed = false;
+        load_or_build_sysprompt_cache(pos, sys_primed, false);
+
         std::string user_payload = prompt;
         last_ue_inj = UserEngramInjectResult{};
         if (ue_lib.mode != UserEngramLibMode::OFF && !ue_lib.empty()) {
@@ -1948,12 +2216,12 @@ int main(int argc, char **argv) {
             }
         }
         std::string full;
-        if (!system_prompt.empty()) full += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        if (!sys_primed && !system_prompt.empty()) full += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
         full += "<|im_start|>user\n" + user_payload + "<|im_end|>\n<|im_start|>assistant\n";
         full += no_think ? "<think></think>" : "<think>";
         auto toks = gguf.encode(full);
-        std::printf("\n[GENERATION] Prompt tokens: %zu | Generating up to %d tokens...\n--- OUTPUT START ---\n", toks.size(), max_gen);
-        int pos = 0;
+        std::printf("\n[GENERATION] Prompt tokens: %zu (+%d cached sys) | Generating up to %d tokens...\n--- OUTPUT START ---\n",
+                    toks.size(), pos, max_gen);
         run_turn(toks, pos, true);
         std::printf("--- OUTPUT END ---\n");
     }

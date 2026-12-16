@@ -115,6 +115,22 @@ public:
         return static_cast<int>(entries_.size()) - 1;
     }
 
+    bool remove_by_path(const std::string &path) {
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].path == path) {
+                const int idx = static_cast<int>(i);
+                entries_.erase(entries_.begin() + idx);
+                if (pinned_idx == idx) { pinned_idx = -1; if (mode == UserEngramLibMode::PINNED) mode = entries_.empty() ? UserEngramLibMode::OFF : UserEngramLibMode::AUTO; }
+                else if (pinned_idx > idx) --pinned_idx;
+                if (active_io_idx == idx) active_io_idx = -1;
+                else if (active_io_idx > idx) --active_io_idx;
+                rebuild_global_idf();
+                return true;
+            }
+        }
+        return false;
+    }
+
     int scan_directory(const std::string &dir_path, const std::function<std::string(int32_t)> &decode_fn) {
         source_dir = dir_path;
         std::error_code ec;

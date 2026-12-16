@@ -3,6 +3,7 @@
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
 #include "user_engram_ingest_v2.hpp"
+#include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
 
 #include <cassert>
@@ -448,7 +449,59 @@ int main() {
         auto r_single_start = lib_restarted.route_query("start", {}, dec, 3, 280, 1024, 4.5, 280);
         assert(r_single_start.inj.num_chunks == 0);
 
-        std::printf("[12/12] Plain-number, topic-switch & single-word AUTO guards OK (riddle=0, cpp=0, write-code=0, oil=0, start=0)\n");
+        std::printf("[12/13] Plain-number, topic-switch & single-word AUTO guards OK (riddle=0, cpp=0, write-code=0, oil=0, start=0)\n");
+    }
+
+    // 13. Zero-Friction KB Ops (v0.4): /ingest arg parser, stem sanitizer, inbox scan/archive, /notes list/rm/clear
+    {
+        std::string sp, al;
+        assert(parse_ingest_command_args("'/tmp/Moja Instrukcja 2026.pdf' Moja_Kosiarka", sp, al));
+        assert(sp == "/tmp/Moja Instrukcja 2026.pdf");
+        assert(al == "moja_kosiarka");
+        assert(sanitize_engram_stem("Instrukcja STIGA ST 3256 P!") == "instrukcja_stiga_st_3256_p");
+
+        const std::filesystem::path inbox_root = std::filesystem::path(lib_dir) / "inbox";
+        std::filesystem::create_directories(inbox_root, ec);
+        {
+            std::ofstream f1(inbox_root / "guide.txt"); f1 << "Sample guide text\n";
+            std::ofstream f2(inbox_root / "spec.md");  f2 << "# Spec\n";
+            std::ofstream f3(inbox_root / ".hidden.txt"); f3 << "ignore\n";
+            std::ofstream f4(inbox_root / "image.png"); f4 << "ignore\n";
+        }
+        auto found = scan_inbox_documents(lib_dir);
+        assert(found.size() == 2);
+        std::string arch_path, aerr;
+        assert(archive_inbox_document(found[0], inbox_root.string(), &arch_path, &aerr));
+        assert(std::filesystem::exists(arch_path));
+        assert(scan_inbox_documents(lib_dir).size() == 1);
+
+        // Session notes inspection, single-entry deletion, and clean clear
+        const std::string notes_delta = lib_dir + "/kb_notes_test.engram_delta";
+        auto enc_fn = [&](const std::string &s) { return tok.encode(s); };
+        auto emb_fn = [&](const std::vector<int32_t> &, float *out_v) {
+            for (int d = 0; d < USER_ENGRAM_D_MODEL; ++d) out_v[d] = 0.01f;
+        };
+        std::string rerr;
+        assert(rewrite_session_notes_delta(notes_delta,
+                                           {"Pierwsza regula: moment 20 Nm", "Druga regula: luz 0.15 mm"},
+                                           enc_fn, emb_fn, 1, 128, &rerr));
+        auto nlist = load_session_notes_from_delta(notes_delta, dec);
+        assert(nlist.size() == 2);
+        assert(nlist[0].find("20 Nm") != std::string::npos);
+        assert(nlist[1].find("0.15 mm") != std::string::npos);
+
+        // Remove note #1 -> only #2 remains
+        nlist.erase(nlist.begin());
+        assert(rewrite_session_notes_delta(notes_delta, nlist, enc_fn, emb_fn, 1, 128, &rerr));
+        auto nlist2 = load_session_notes_from_delta(notes_delta, dec);
+        assert(nlist2.size() == 1 && nlist2[0].find("0.15 mm") != std::string::npos);
+
+        // Clear all notes -> file removed & library updated cleanly
+        assert(lib_restarted.add_file(notes_delta, dec) >= 0);
+        assert(rewrite_session_notes_delta(notes_delta, {}, enc_fn, emb_fn, 1, 128, &rerr));
+        assert(!std::filesystem::exists(notes_delta));
+        assert(lib_restarted.remove_by_path(notes_delta));
+        std::printf("[13/13] Zero-Friction KB Ops OK (parse/sanitize, inbox scan+archive, /notes list+rm+clear)\n");
     }
 
     std::filesystem::remove(delta_path, ec);

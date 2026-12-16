@@ -12,7 +12,7 @@ exec "${ROOT_DIR}/build/dynamic_engram_cli" \
   --engram ~/modele/Qwen4-35B-A3B/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
   --cache ~/modele/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache \
   --threads 3 \
-  --max-seq 32768 \
+  --max-seq 16384 \
   --moe-top-p 1.00 \
   --temp 0.45 \
   --repeat-penalty 1.05 \

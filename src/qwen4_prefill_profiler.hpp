@@ -157,6 +157,10 @@ struct Qwen4PrefillProfiler {
             mtp_prime_ms / 1000.0, mtp_prime_ms * pct,
             lm_head_ms / 1000.0);
     }
+
+    void release_scratch() {
+        std::unordered_set<int32_t>().swap(engram_global_seen);
+    }
 };
 
 } // namespace n100

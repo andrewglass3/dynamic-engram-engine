@@ -31,6 +31,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <vector>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 namespace n100 {
 
@@ -3120,13 +3123,15 @@ struct Qwen4MoeRuntime {
         bool have_prev_h = (start_pos > 0 && has_last_trunk_h);
         if (have_prev_h) std::memcpy(prev_h.data(), last_trunk_h.data(), HC_DIM * sizeof(float));
 
-        // Wave 8C: For long initial prefills (> 512 tok), prime blk.40 MTP only on the last ~512 tokens.
+        // Wave 8C / v0.4.1: For longer prefills (> 64 tok), prime blk.40 MTP only on the last ~64 tokens.
         // Trunk always verifies losslessly, and mtp.kv_valid_start prevents blk.40 from reading uninitialized KV!
-        constexpr int MTP_PRIME_WINDOW = 512;
-        int mtp_skip_until = 0;
-        if (start_pos == 0 && mtp.loaded && n_toks > MTP_PRIME_WINDOW) {
-            mtp_skip_until = ((n_toks - MTP_PRIME_WINDOW) / 4) * 4;
-            mtp.kv_valid_start = mtp_skip_until;
+        constexpr int MTP_PRIME_WINDOW = 64;
+        int mtp_skip_until = start_pos;
+        if (mtp.loaded && n_toks > MTP_PRIME_WINDOW) {
+            mtp_skip_until = start_pos + (((n_toks - MTP_PRIME_WINDOW) / 4) * 4);
+            if (mtp_skip_until > mtp.kv_valid_start) {
+                mtp.kv_valid_start = mtp_skip_until;
+            }
         }
 
         auto prime_mtp_chunk = [&](const float *h_base, int ch, int off) {
@@ -3230,7 +3235,15 @@ struct Qwen4MoeRuntime {
             prefill_prof.wall_ms  += (now_ms() - t0);
             prefill_prof.print_report(cold_io ? cold_io->using_io_uring : false,
                                       engram_io.io ? engram_io.io->using_io_uring : false);
+            prefill_prof.release_scratch();
         }
+        igpu_h_chunk.clear();
+        igpu_h_chunk.shrink_to_fit();
+        igpu_df_aux.clear();
+        igpu_df_aux.shrink_to_fit();
+#ifdef __GLIBC__
+        malloc_trim(0);
+#endif
         return tot;
     }
 
