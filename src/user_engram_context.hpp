@@ -103,9 +103,11 @@ public:
         flush_word();
     }
 
-    // Retrieve up to `max_chunks` non-overlapping asymmetric (20% pre / 80% post) windows.
-    // Enforces IDF-weighted relevance >= `min_score` (default 4.5) AND >= 1 specific hit
-    // (idf >= 2.2 or technical code/number) so general C++/chat queries inject 0 tokens!
+    // Retrieve up to `max_chunks` non-overlapping, diversified asymmetric (20% pre / 80% post) windows.
+    // Enforces:
+    //   - IDF-weighted relevance >= `min_score` (default 4.5) AND >= 1 specific hit
+    //   - Technical PL/EN/IT/DE synonym expansion (shared term_id so it never inflates coverage)
+    //   - Minimum token gap `min_gap_tokens` (default = eff_win) between selected chunks for diversity!
     UserEngramInjectResult retrieve(
         const std::string &current_query,
         const std::vector<std::string> &recent_user_queries,
@@ -113,7 +115,8 @@ public:
         int max_chunks = 3,
         int window_toks = 160,
         int max_total_tokens = 1024,
-        double min_score = 4.5) const {
+        double min_score = 4.5,
+        int min_gap_tokens = -1) const {
         UserEngramInjectResult res;
         if (!ready() || max_chunks <= 0 || window_toks <= 0 || max_total_tokens <= 0) return res;
 
@@ -212,6 +215,26 @@ public:
                     score_positions(it_stem->second, 0.72, false);
                 }
             }
+
+            // Technical PL/EN/IT/DE synonym expansion (shares the SAME `term_id` so it never double-counts
+            // the same bin, while allowing Polish queries to directly hit English/Italian spec tables!)
+            const auto &syns = lookup_tech_synonyms(qt.word, qt.stem);
+            for (const char *syn_c : syns) {
+                const std::string syn(syn_c);
+                if (syn == qt.word) continue;
+                auto it_syn = postings_.find(syn);
+                if (it_syn != postings_.end()) {
+                    score_positions(it_syn->second, 0.85, true);
+                } else {
+                    const std::string sstem = utf8_stem_prefix(syn, 5);
+                    if (!sstem.empty()) {
+                        auto it_sstem = stem_postings_.find(sstem);
+                        if (it_sstem != stem_postings_.end()) {
+                            score_positions(it_sstem->second, 0.65, false);
+                        }
+                    }
+                }
+            }
         }
 
         // Pass 2: Cross-table linking for multilingual numbered manuals ([1]..[60])!
@@ -290,23 +313,24 @@ public:
 
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.score > b.score; });
 
-        // Select up to `eff_chunks` strictly non-overlapping ASYMMETRIC windows (20% pre / 80% post):
-        // Table headers and model titles sit above their rows/values, so biasing 80% forward captures full tables!
+        // Select up to `eff_chunks` diversified, strictly non-overlapping ASYMMETRIC windows (20% pre / 80% post):
+        // Enforce minimum gap `eff_gap` between windows so chunks cover distinct sections (e.g. spec table + maintenance + legend)!
         const int pre_toks = eff_win / 5;
+        const int eff_gap = (min_gap_tokens >= 0) ? min_gap_tokens : eff_win;
         std::vector<std::pair<int, int>> chosen_ranges;
         for (const auto &c : cands) {
             if (static_cast<int>(chosen_ranges.size()) >= eff_chunks) break;
             const int anchor = std::min(n_toks - 1, c.bin * stride);
             const int start = std::max(0, anchor - pre_toks);
             const int end   = std::min(n_toks, start + eff_win);
-            bool overlaps = false;
+            bool too_close = false;
             for (const auto &r : chosen_ranges) {
-                if (start < r.second && end > r.first) {
-                    overlaps = true;
+                if (start < r.second + eff_gap && end + eff_gap > r.first) {
+                    too_close = true;
                     break;
                 }
             }
-            if (overlaps) continue;
+            if (too_close) continue;
             chosen_ranges.push_back({start, end});
             if (res.top_score < c.score) res.top_score = c.score;
         }
@@ -387,6 +411,40 @@ private:
             "into", "your", "manual", "model"
         };
         return STOP.count(w) > 0;
+    }
+
+    static const std::vector<const char *> &lookup_tech_synonyms(const std::string &word, const std::string &stem) {
+        static const std::vector<const char *> EMPTY;
+        static const std::vector<std::vector<const char *>> GROUPS = {
+            {"olej", "oleju", "olejowy", "oil", "olio", "lubricant", "sae", "smar"},
+            {"świeca", "świecy", "swieca", "swiecy", "zapłonowa", "zaplonowa", "spark", "plug", "candela", "zundkerze"},
+            {"paliwo", "paliwa", "benzyna", "fuel", "gasoline", "petrol", "carburante", "benzin"},
+            {"moment", "dokręcania", "dokrecania", "torque", "coppia", "drehmoment"},
+            {"ciśnienie", "cisnienie", "pressure", "pressione", "druck"},
+            {"filtr", "filtra", "filter", "filtro"},
+            {"akumulator", "bateria", "battery", "batteria", "akku"},
+            {"bezpiecznik", "fuse", "fusibile", "sicherung"},
+            {"napięcie", "napiecie", "voltage", "tensione", "spannung"},
+            {"moc", "mocy", "power", "potenza", "leistung"},
+            {"pojemność", "pojemnosc", "capacity", "capacita", "displacement", "cilindrata"},
+            {"silnik", "silnika", "silnikowy", "engine", "motor", "motore"},
+            {"temperatura", "temperature", "temp"},
+            {"szczelina", "przerwa", "elektrod", "gap", "distanza", "abstand"},
+            {"pasek", "paska", "belt", "cinghia", "riemen"},
+            {"nóż", "noz", "ostrze", "wirnik", "blade", "auger", "lama", "coclea"},
+            {"konserwacja", "serwis", "wymiana", "maintenance", "service", "manutenzione", "wartung"},
+            {"awaria", "usterka", "fault", "troubleshooting", "guasto"}
+        };
+        for (const auto &g : GROUPS) {
+            for (const char *term : g) {
+                if (word == term) return g;
+                if (!stem.empty()) {
+                    const std::string ts = utf8_stem_prefix(std::string(term), 5);
+                    if (!ts.empty() && ts == stem) return g;
+                }
+            }
+        }
+        return EMPTY;
     }
 
     static bool is_indexable(const std::string &w) {

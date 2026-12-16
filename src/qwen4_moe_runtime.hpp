@@ -183,6 +183,11 @@ struct Qwen4MoeRuntime {
         return user_engram_enabled;
     }
 
+    void disable_user_engram() {
+        user_engram_io.close_reader();
+        user_engram_enabled = false;
+    }
+
     static float compute_engram_surprise(const float *ctx_vec, const float *ple_vec, int dim) noexcept {
         double dot = 0.0, nc = 0.0, np = 0.0;
         for (int d = 0; d < dim; ++d) {

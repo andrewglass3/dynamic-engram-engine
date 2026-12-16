@@ -1,0 +1,215 @@
+#pragma once
+// Dynamic User-Engram Multi-Document Library (--user-engram-dir + live /engram switching)
+//   - Scans a directory of *.engram_delta files and keeps ONLY lightweight IDF indexes in RAM (< 1 MiB/doc)
+//   - Only ONE active O_DIRECT + io_uring reader is open at a time inside Qwen4MoeRuntime (zero extra threads)
+//   - Supports three live modes without restarting the 57B model:
+//       AUTO   : automatically selects the best matching .engram_delta per turn via IDF score and switches io_uring in < 1 ms
+//       PINNED : locks a specific document (/engram <name>)
+//       OFF    : disables User-Engram cleanly (/engram off)
+
+#include "user_engram_context.hpp"
+#include "user_engram_delta.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace n100 {
+
+enum class UserEngramLibMode { OFF, AUTO, PINNED };
+
+struct UserEngramDocEntry {
+    std::string name; // stem without .engram_delta
+    std::string path;
+    UserEngramHeader hdr{};
+    std::size_t file_bytes = 0;
+    UserEngramContextIndex ctx_index;
+};
+
+struct UserEngramRouteResult {
+    UserEngramInjectResult inj;
+    int doc_idx = -1; // index in library_.entries(), or -1 if no match / OFF
+};
+
+class UserEngramLibrary {
+public:
+    UserEngramLibMode mode = UserEngramLibMode::OFF;
+    int pinned_idx = -1;
+    int active_io_idx = -1;
+    std::string source_dir;
+
+    const std::vector<UserEngramDocEntry> &entries() const noexcept { return entries_; }
+    bool empty() const noexcept { return entries_.empty(); }
+
+    void clear() {
+        entries_.clear();
+        pinned_idx = -1;
+        active_io_idx = -1;
+        mode = UserEngramLibMode::OFF;
+    }
+
+    int add_file(const std::string &path, const std::function<std::string(int32_t)> &decode_fn,
+                 std::string *err_out = nullptr) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            if (err_out) *err_out = "Cannot open .engram_delta: " + path;
+            return -1;
+        }
+        UserEngramHeader hdr{};
+        f.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
+        if (!f || hdr.magic != USER_ENGRAM_MAGIC || hdr.version != USER_ENGRAM_VERSION ||
+            hdr.d_model != USER_ENGRAM_D_MODEL || hdr.n_buckets == 0) {
+            if (err_out) *err_out = "Invalid .engram_delta header: " + path;
+            return -1;
+        }
+
+        std::vector<int32_t> sam_toks;
+        if (hdr.n_sam_tokens > 0) {
+            sam_toks.resize(hdr.n_sam_tokens);
+            f.seekg(static_cast<std::streamoff>(hdr.sam_file_off));
+            f.read(reinterpret_cast<char *>(sam_toks.data()),
+                   static_cast<std::streamsize>(sam_toks.size() * sizeof(int32_t)));
+        }
+        std::error_code ec;
+        const std::size_t fbytes = static_cast<std::size_t>(std::filesystem::file_size(path, ec));
+        const std::filesystem::path fp(path);
+        const std::string stem = fp.stem().string();
+
+        // Avoid duplicates by canonical/exact path
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].path == path) {
+                entries_[i].hdr = hdr;
+                entries_[i].file_bytes = fbytes;
+                entries_[i].ctx_index.build(sam_toks, decode_fn);
+                return static_cast<int>(i);
+            }
+        }
+
+        UserEngramDocEntry entry;
+        entry.name = stem;
+        entry.path = path;
+        entry.hdr = hdr;
+        entry.file_bytes = fbytes;
+        entry.ctx_index.build(sam_toks, decode_fn);
+        entries_.push_back(std::move(entry));
+        return static_cast<int>(entries_.size()) - 1;
+    }
+
+    int scan_directory(const std::string &dir_path, const std::function<std::string(int32_t)> &decode_fn) {
+        source_dir = dir_path;
+        std::error_code ec;
+        if (!std::filesystem::exists(dir_path, ec) || !std::filesystem::is_directory(dir_path, ec)) {
+            return 0;
+        }
+        std::vector<std::string> found;
+        for (const auto &de : std::filesystem::directory_iterator(dir_path, ec)) {
+            if (!de.is_regular_file()) continue;
+            if (de.path().extension() == ".engram_delta") {
+                found.push_back(de.path().string());
+            }
+        }
+        std::sort(found.begin(), found.end());
+        int loaded_cnt = 0;
+        for (const std::string &p : found) {
+            if (add_file(p, decode_fn) >= 0) ++loaded_cnt;
+        }
+        if (loaded_cnt > 0 && mode == UserEngramLibMode::OFF) {
+            mode = UserEngramLibMode::AUTO;
+        }
+        return loaded_cnt;
+    }
+
+    int find_by_name(const std::string &query) const {
+        if (query.empty()) return -1;
+        auto to_low = [](std::string s) {
+            for (char &c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        const std::string q = to_low(query);
+        // 1) Exact stem match
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (to_low(entries_[i].name) == q) return static_cast<int>(i);
+        }
+        // 2) Substring prefix/contains match
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (to_low(entries_[i].name).find(q) != std::string::npos) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    bool pin_by_name(const std::string &name) {
+        const int idx = find_by_name(name);
+        if (idx < 0) return false;
+        pinned_idx = idx;
+        mode = UserEngramLibMode::PINNED;
+        return true;
+    }
+
+    void set_auto() {
+        pinned_idx = -1;
+        mode = entries_.empty() ? UserEngramLibMode::OFF : UserEngramLibMode::AUTO;
+    }
+
+    void set_off() {
+        pinned_idx = -1;
+        mode = UserEngramLibMode::OFF;
+    }
+
+    // Routes a query across the library (single pinned doc in PINNED mode, or best IDF match in AUTO mode).
+    UserEngramRouteResult route_query(
+        const std::string &current_query,
+        const std::vector<std::string> &recent_user_queries,
+        const std::function<std::string(int32_t)> &decode_fn,
+        int max_chunks = 3,
+        int window_toks = 160,
+        int max_total_tokens = 1024,
+        double min_score = 4.5,
+        int min_gap_tokens = -1) const {
+        UserEngramRouteResult out;
+        if (mode == UserEngramLibMode::OFF || entries_.empty()) return out;
+
+        if (mode == UserEngramLibMode::PINNED) {
+            if (pinned_idx < 0 || static_cast<std::size_t>(pinned_idx) >= entries_.size()) return out;
+            out.doc_idx = pinned_idx;
+            if (max_chunks > 0 && entries_[static_cast<std::size_t>(pinned_idx)].ctx_index.ready()) {
+                out.inj = entries_[static_cast<std::size_t>(pinned_idx)].ctx_index.retrieve(
+                    current_query, recent_user_queries, decode_fn,
+                    max_chunks, window_toks, max_total_tokens, min_score, min_gap_tokens);
+            }
+            return out;
+        }
+
+        // AUTO mode: pick the document with the highest IDF top_score >= min_score
+        double best_score = 0.0;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            const auto &e = entries_[i];
+            if (!e.ctx_index.ready()) continue;
+            const auto r = e.ctx_index.retrieve(
+                current_query, recent_user_queries, decode_fn,
+                std::max(1, max_chunks), window_toks, max_total_tokens, min_score, min_gap_tokens);
+            if (r.num_chunks > 0 && r.top_score > best_score) {
+                best_score = r.top_score;
+                out.doc_idx = static_cast<int>(i);
+                out.inj = (max_chunks > 0) ? r : UserEngramInjectResult{};
+            }
+        }
+        return out;
+    }
+
+    const std::string &active_name() const {
+        static const std::string NONE = "off";
+        if (active_io_idx >= 0 && static_cast<std::size_t>(active_io_idx) < entries_.size()) {
+            return entries_[static_cast<std::size_t>(active_io_idx)].name;
+        }
+        return NONE;
+    }
+
+private:
+    std::vector<UserEngramDocEntry> entries_;
+};
+
+} // namespace n100

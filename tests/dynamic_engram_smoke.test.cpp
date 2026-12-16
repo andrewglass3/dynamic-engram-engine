@@ -1,6 +1,7 @@
 #include "qwen4_suffix_spec.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
+#include "user_engram_library.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -230,9 +231,19 @@ int main() {
     assert(inj2.formatted_block.find("3256") != std::string::npos);
     assert(inj2.formatted_block.find("SAE 5W-30") != std::string::npos);
     assert(inj2.formatted_block.find("F7RTC") != std::string::npos);
-    std::printf("[5/6] SAM-Context Injection (20/80 + cross-table [8]/[10] + 1024t) OK: T1=%dx%dt (%dt) T2=%dx%dt (%dt) -> found F7RTC & SAE 5W-30\n",
-                inj1.num_chunks, inj1.window_tokens, inj1.total_tokens,
-                inj2.num_chunks, inj2.window_tokens, inj2.total_tokens);
+    // Technical PL->IT/EN synonym + chunk diversification test (WITHOUT mentioning model number 3256!):
+    // Polish query "Jaki olej silnikowy i swieca zaplonowa?" must bridge via technical synonyms (olej->olio, swieca->candela)
+    // and diversify chunks across BOTH the Polish legend (r=40) AND the distant Italian spec table (r=180)!
+    const std::string q_syn = "Jaki olej silnikowy i swieca zaplonowa?";
+    const auto inj_syn = ctx_idx.retrieve(q_syn, {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(inj_syn.num_chunks >= 2 && inj_syn.total_tokens <= 1024);
+    assert(inj_syn.formatted_block.find("LEGENDA POLSKA") != std::string::npos);
+    assert(inj_syn.formatted_block.find("SAE 5W-30") != std::string::npos);
+    assert(inj_syn.formatted_block.find("F7RTC") != std::string::npos);
+    std::printf("[5/6] SAM-Context Injection (20/80 + cross-table + PL->IT/EN synonyms + min_gap) OK: T1=%dx%dt T2=%dx%dt Syn=%dx%dt -> found F7RTC & SAE 5W-30\n",
+                inj1.num_chunks, inj1.window_tokens,
+                inj2.num_chunks, inj2.window_tokens,
+                inj_syn.num_chunks, inj_syn.window_tokens);
 
     // 6) SAM-Context Injection Scenario B: unrelated C++ query sharing common Polish words ("liczba", "pierwsza", "uzycia", "czasie")
     //    + unrelated literary query -> BOTH must inject 0 chunks (0 prefill overhead!)
@@ -247,10 +258,60 @@ int main() {
     assert(inj_none.num_chunks == 0);
     assert(inj_none.total_tokens == 0);
     assert(inj_none.formatted_block.empty());
-    std::printf("[6/6] SAM-Context Injection (C++ w/ common words & unrelated query) OK: 0 chunks injected (0 prefill overhead)\n");
+    std::printf("[6/7] SAM-Context Injection (C++ w/ common words & unrelated query) OK: 0 chunks injected (0 prefill overhead)\n");
 
+    // 7) Multi-document UserEngramLibrary (--user-engram-dir): AUTO routing + live PINNED/OFF switching
+    const std::string lib_dir = "/tmp/ue_lib_smoke";
     std::error_code ec;
+    std::filesystem::create_directories(lib_dir, ec);
+    const std::string doc1_path = lib_dir + "/stiga_3256p.engram_delta";
+    const std::string doc2_path = lib_dir + "/serwer_n100.engram_delta";
+    std::filesystem::copy_file(delta_path, doc1_path, std::filesystem::copy_options::overwrite_existing, ec);
+
+    std::string net_doc;
+    for (int r = 0; r < 60; ++r) {
+        net_doc += "Dokumentacja klastra domowego N100 rozdzial " + std::to_string(r + 1) + ". ";
+        if (r == 25) {
+            net_doc += "Konfiguracja tunelu WireGuard na interfejsie VLAN-404: port UDP 51820, MTU 1420, podsiec 10.77.0.0/24.\n";
+        }
+    }
+    const std::vector<int32_t> net_toks = tok.encode(net_doc);
+    UserEngramBuilder net_builder(512);
+    for (std::size_t i = 0; i < net_toks.size(); ++i) {
+        const uint64_t h = user_engram_ngram_hash(net_toks.data(), static_cast<int>(i), -1);
+        net_builder.observe_token(net_toks[i], h, ctx_vec.data(), 0.80f);
+    }
+    assert(net_builder.save_atomic(doc2_path, 48, nullptr, &err));
+
+    UserEngramLibrary lib;
+    const int n_scanned = lib.scan_directory(lib_dir, dec);
+    assert(n_scanned == 2);
+    assert(lib.mode == UserEngramLibMode::AUTO);
+
+    const auto r_stiga = lib.route_query("Jaki olej silnikowy i swieca do ST 3256 P?", {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(r_stiga.doc_idx >= 0 && lib.entries()[static_cast<std::size_t>(r_stiga.doc_idx)].name == "stiga_3256p");
+    assert(r_stiga.inj.formatted_block.find("F7RTC") != std::string::npos);
+
+    const auto r_net = lib.route_query("Jaki port i MTU ma WireGuard w VLAN-404?", {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(r_net.doc_idx >= 0 && lib.entries()[static_cast<std::size_t>(r_net.doc_idx)].name == "serwer_n100");
+    assert(r_net.inj.formatted_block.find("51820") != std::string::npos);
+    assert(r_net.inj.formatted_block.find("1420") != std::string::npos);
+
+    const auto r_none = lib.route_query(q_cpp, {}, dec, 3, 280, 1024, 4.5, 280);
+    assert(r_none.doc_idx == -1 && r_none.inj.num_chunks == 0);
+
+    // Live manual switching: pin -> off -> auto
+    assert(lib.pin_by_name("serwer"));
+    assert(lib.mode == UserEngramLibMode::PINNED);
+    lib.set_off();
+    assert(lib.mode == UserEngramLibMode::OFF);
+    assert(lib.route_query("WireGuard VLAN-404", {}, dec).doc_idx == -1);
+    lib.set_auto();
+    assert(lib.mode == UserEngramLibMode::AUTO);
+    std::printf("[7/7] Multi-doc UserEngramLibrary (AUTO routing + live pin/off/auto) OK: stiga_3256p <-> serwer_n100\n");
+
     std::filesystem::remove(delta_path, ec);
+    std::filesystem::remove_all(lib_dir, ec);
     std::printf("ALL SMOKE TESTS PASSED!\n");
     return 0;
 }

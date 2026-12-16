@@ -5,6 +5,7 @@
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
+#include "user_engram_library.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -317,11 +318,13 @@ int main(int argc, char **argv) {
             "  --ingest-overlap <N>  Token overlap between B=256 ingest windows (default: 48, range 32..64)\n"
             "  --engram-buckets <N>  Number of 4 KiB hash buckets in .engram_delta (default: 4096 = 16 MiB)\n"
             "  --user-engram <path>  Attach dynamic .engram_delta for parallel io_uring lookup + SAM seeding\n"
+            "  --user-engram-dir <d> Load a directory of *.engram_delta files (AUTO routing + live /engram switching)\n"
             "  --user-engram-gate <F> Max L2-normalized blend gate into Layer 1 PLE (default: 0.30, max: 0.30)\n"
             "  --ue-inject-chunks <N> SAM-Context Injection chunks from user_sam_tokens (default: 3, 0=off)\n"
             "  --ue-chunk-toks <N>   Token window per injected SAM-Context chunk (default: 160, 20%% pre / 80%% post)\n"
             "  --ue-max-ctx <N>      Max total injected SAM-Context token budget (default: 1024, range 128..4096)\n"
             "  --ue-min-score <F>    Min IDF relevance score to inject SAM-Context chunks (default: 4.5)\n"
+            "  --ue-min-gap <N>      Min token gap between injected chunks for diversity (default: auto = chunk_toks)\n"
             "  --pdf-layout / --no-pdf-layout  Preserve multi-column PDF tables via pdftotext -layout (default: ON)\n"
             "  --probe-teal          Measure real SiLU(gate)*up channel sparsity & bottom-40%% L2 energy at exit\n"
             "  --profile-dense       Print micro-breakdown of dense_ms (prep/gemm/conv/rec/qsa) per token\n"
@@ -342,6 +345,7 @@ int main(int argc, char **argv) {
     std::string ingest_path;
     std::string save_engram_path;
     std::string user_engram_path;
+    std::string user_engram_dir;
     int ingest_overlap = 48;
     uint32_t engram_buckets = 4096;
     float user_engram_gate = 0.30f;
@@ -349,6 +353,7 @@ int main(int argc, char **argv) {
     int ue_chunk_toks = 160;
     int ue_max_ctx = 1024;
     double ue_min_score = 4.5;
+    int ue_min_gap = -1;
     bool pdf_layout = true;
     int dflash_hook_mode = 0;
     int dflash_verify_b = 4;
@@ -401,11 +406,13 @@ int main(int argc, char **argv) {
         else if (a == "--ingest-overlap" && i + 1 < argc)  ingest_overlap = std::clamp(std::atoi(argv[++i]), 32, 64);
         else if (a == "--engram-buckets" && i + 1 < argc)  engram_buckets = static_cast<uint32_t>(std::max(256, std::atoi(argv[++i])));
         else if (a == "--user-engram" && i + 1 < argc)     user_engram_path = argv[++i];
+        else if (a == "--user-engram-dir" && i + 1 < argc) user_engram_dir = argv[++i];
         else if (a == "--user-engram-gate" && i + 1 < argc) user_engram_gate = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 0.30f);
         else if (a == "--ue-inject-chunks" && i + 1 < argc) ue_inject_chunks = std::clamp(std::atoi(argv[++i]), 0, 8);
         else if (a == "--ue-chunk-toks" && i + 1 < argc)    ue_chunk_toks = std::clamp(std::atoi(argv[++i]), 48, 512);
         else if (a == "--ue-max-ctx" && i + 1 < argc)       ue_max_ctx = std::clamp(std::atoi(argv[++i]), 128, 4096);
         else if (a == "--ue-min-score" && i + 1 < argc)     ue_min_score = std::clamp(std::atof(argv[++i]), 0.5, 50.0);
+        else if (a == "--ue-min-gap" && i + 1 < argc)       ue_min_gap = std::clamp(std::atoi(argv[++i]), 0, 4096);
         else if (a == "--pdf-layout")                       pdf_layout = true;
         else if (a == "--no-pdf-layout")                    pdf_layout = false;
         else if (a == "--probe-teal")                     probe_teal = true;
@@ -529,19 +536,46 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    UserEngramContextIndex ue_ctx_index;
+    UserEngramLibrary ue_lib;
     UserEngramInjectResult last_ue_inj{};
     auto decode_tok_fn = [&](int32_t id) { return gguf.decode_token(id); };
 
+    auto sync_active_user_engram = [&](int target_idx) {
+        if (target_idx == ue_lib.active_io_idx) return;
+        if (target_idx < 0 || static_cast<std::size_t>(target_idx) >= ue_lib.entries().size()) {
+            rt.disable_user_engram();
+            ue_lib.active_io_idx = -1;
+            return;
+        }
+        std::string ue_err;
+        if (rt.enable_user_engram(ue_lib.entries()[static_cast<std::size_t>(target_idx)].path, user_engram_gate, &ue_err)) {
+            ue_lib.active_io_idx = target_idx;
+        } else {
+            std::fprintf(stderr, "[WARN] %s\n", ue_err.c_str());
+        }
+    };
+
+    if (!user_engram_dir.empty()) {
+        std::string dpath = user_engram_dir;
+        if (!dpath.empty() && dpath[0] == '~') {
+            if (const char *home = std::getenv("HOME")) dpath = std::string(home) + dpath.substr(1);
+        }
+        const int n_dir = ue_lib.scan_directory(dpath, decode_tok_fn);
+        if (!json_chat) {
+            std::fprintf(stderr, "[USER-ENGRAM-DIR] Scanned %s -> %d .engram_delta file(s) (mode=AUTO, min_score=%.1f)\n",
+                         dpath.c_str(), n_dir, ue_min_score);
+        }
+    }
     if (!user_engram_path.empty()) {
         std::string ue_err;
-        if (!rt.enable_user_engram(user_engram_path, user_engram_gate, &ue_err)) {
+        const int idx = ue_lib.add_file(user_engram_path, decode_tok_fn, &ue_err);
+        if (idx < 0) {
             std::fprintf(stderr, "[WARN] %s\n", ue_err.c_str());
         } else {
-            if (ue_inject_chunks > 0 && !rt.user_engram_io.sam_tokens.empty()) {
-                ue_ctx_index.build(rt.user_engram_io.sam_tokens, decode_tok_fn);
-            }
-            if (!json_chat) {
+            ue_lib.pinned_idx = idx;
+            ue_lib.mode = UserEngramLibMode::PINNED;
+            sync_active_user_engram(idx);
+            if (!json_chat && rt.user_engram_enabled) {
                 std::fprintf(stderr, "[USER-ENGRAM] Loaded %s (%.2f MiB, %u/%u entries, %zu SAM tok, gate<=%.2f, ctx-inject=%dx%dt<=%dt min_score=%.1f, %s)\n",
                              user_engram_path.c_str(),
                              static_cast<double>(rt.user_engram_io.file_bytes) / (1024.0 * 1024.0),
@@ -551,6 +585,9 @@ int main(int argc, char **argv) {
                              (rt.user_engram_io.io && rt.user_engram_io.io->using_io_uring) ? "io_uring O_DIRECT" : "pread O_DIRECT");
             }
         }
+    } else if (!ue_lib.empty()) {
+        // Pre-open the first document so io_uring is warm immediately (AUTO will switch on demand in < 1 ms)
+        sync_active_user_engram(0);
     }
     rt.build_1bit_lm_sieve(std::max(threads, 4));
     rt.mtp_pos_offset = mtp_pos_off;
@@ -604,13 +641,14 @@ int main(int argc, char **argv) {
                     dflash2_active ? "DFlash2 Q4_0 + SAM-First"
                                    : (mtp_active ? "MTP blk.40 + SAM-First + FR-Spec" : "Standard B=1"),
                     pal.rst, rt.moe_top_p, temp, think_budget);
-        if (rt.user_engram_enabled) {
-            std::printf("%s│%s  %sU-Engram%s %.2f MiB (%u/%u wpisów, %zu SAM tok, gate<=%.2f, %s)\n",
+        if (!ue_lib.empty()) {
+            const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
+                             : (ue_lib.mode == UserEngramLibMode::PINNED ? "PINNED" : "OFF");
+            std::printf("%s│%s  %sU-Engram%s %zu dok. (%s, aktywny: %s, gate<=%.2f, %s)\n",
                         pal.border, pal.rst, pal.think, pal.rst,
-                        static_cast<double>(rt.user_engram_io.file_bytes) / (1024.0 * 1024.0),
-                        rt.user_engram_io.hdr.n_entries, rt.user_engram_io.hdr.n_buckets,
-                        rt.user_engram_io.sam_tokens.size(), rt.user_engram_io.max_gate,
-                        (rt.user_engram_io.io && rt.user_engram_io.io->using_io_uring) ? "io_uring" : "pread");
+                        ue_lib.entries().size(), mstr, ue_lib.active_name().c_str(),
+                        user_engram_gate,
+                        (rt.user_engram_enabled && rt.user_engram_io.io && rt.user_engram_io.io->using_io_uring) ? "io_uring" : "pread");
         }
         std::printf("%s╰───────────────────────────────────────────────────────────────────────────────╯%s\n",
                     pal.border, pal.rst);
@@ -1228,9 +1266,8 @@ int main(int argc, char **argv) {
                     }
                     if (suf_tries > 0) std::printf(" · suf %d/%d", suf_accepts, suf_tries);
                     if (rt.user_engram_enabled) {
-                        std::printf(" · UE %d/%d (%.2f ms/t, %.1f MiB)",
-                                    tot_ue_hits, tot_ue_tries, sum_ue_io_ms * inv_t,
-                                    static_cast<double>(rt.user_engram_io.file_bytes) / (1024.0 * 1024.0));
+                        std::printf(" · UE[%s] %d/%d (%.2f ms/t)",
+                                    ue_lib.active_name().c_str(), tot_ue_hits, tot_ue_tries, sum_ue_io_ms * inv_t);
                         if (last_ue_inj.num_chunks > 0) {
                             std::printf(" · UE-ctx %dx%dt (%dt)",
                                         last_ue_inj.num_chunks, last_ue_inj.window_tokens, last_ue_inj.total_tokens);
@@ -1259,9 +1296,8 @@ int main(int argc, char **argv) {
                         if (suf_tries > 0) std::printf(" · suf %d/%d", suf_accepts, suf_tries);
                     }
                     if (rt.user_engram_enabled) {
-                        std::printf(" · UE %d/%d (%.2f ms/t, %.1f MiB)",
-                                    tot_ue_hits, tot_ue_tries, sum_ue_io_ms * inv_t,
-                                    static_cast<double>(rt.user_engram_io.file_bytes) / (1024.0 * 1024.0));
+                        std::printf(" · UE[%s] %d/%d (%.2f ms/t)",
+                                    ue_lib.active_name().c_str(), tot_ue_hits, tot_ue_tries, sum_ue_io_ms * inv_t);
                         if (last_ue_inj.num_chunks > 0) {
                             std::printf(" · UE-ctx %dx%dt (%dt)",
                                         last_ue_inj.num_chunks, last_ue_inj.window_tokens, last_ue_inj.total_tokens);
@@ -1439,6 +1475,7 @@ int main(int argc, char **argv) {
                 "%s│%s  %s/save-state <nazwa>%s    zapisz stan KV/DeltaNet na NVMe (~20 ms)\n"
                 "%s│%s  %s/load-state <nazwa>%s    wznów sesję z NVMe bez powtarzania prefillu\n"
                 "%s│%s  %s/states%s                lista zapisanych sesji (~/.cache/n100-sessions/)\n"
+                "%s│%s  %s/engrams%s / %s/engram <x>%s lista i przełączanie .engram_delta (nazwa|auto|off|rescan)\n"
                 "%s│%s  %s/status%s / %s/stats%s       stan sprzętu i kontekstu / szczegółowe czasy warstw\n"
                 "%s│%s  %s/reset%s / %s/clear%s / %s/quit%s wyczyść pamięć rozmowy / ekran / wyjdź\n"
                 "%s│%s  %sCtrl+C%s w trakcie odpowiedzi przerywa generowanie • %sCtrl+Shift+V%s wkleja blok\n"
@@ -1455,6 +1492,7 @@ int main(int argc, char **argv) {
                 pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst,
+                pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst, pal.user, pal.rst, pal.user, pal.rst,
                 pal.border, pal.rst, pal.warn, pal.rst, pal.hdr, pal.rst,
@@ -1537,6 +1575,65 @@ int main(int argc, char **argv) {
             if (line == "/chat" || line == "/pl") {
                 temp = 0.70f; repeat_penalty = 1.10f; presence_penalty = 0.50f;
                 std::printf("%s  ✓ Preset Czat PL (T=0.70, rp=1.10, presence=0.50)%s\n", pal.ok, pal.rst);
+                continue;
+            }
+            if (line == "/engrams") {
+                if (ue_lib.empty()) {
+                    std::printf("%s  [Brak załadowanych plików .engram_delta — użyj --user-engram lub --user-engram-dir]%s\n",
+                                pal.think, pal.rst);
+                } else {
+                    const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
+                                     : (ue_lib.mode == UserEngramLibMode::PINNED ? "PINNED" : "OFF");
+                    std::printf("%s  Biblioteka User-Engram (%s, %zu plików):%s\n",
+                                pal.hdr, mstr, ue_lib.entries().size(), pal.rst);
+                    for (std::size_t i = 0; i < ue_lib.entries().size(); ++i) {
+                        const auto &e = ue_lib.entries()[i];
+                        const bool is_act = (static_cast<int>(i) == ue_lib.active_io_idx && rt.user_engram_enabled);
+                        const bool is_pin = (ue_lib.mode == UserEngramLibMode::PINNED && static_cast<int>(i) == ue_lib.pinned_idx);
+                        std::printf("    %s%-24s%s  %5.1f MiB · %u/%u wpisów · %u SAM tok%s%s\n",
+                                    is_act ? pal.ok : pal.user, e.name.c_str(), pal.rst,
+                                    static_cast<double>(e.file_bytes) / (1024.0 * 1024.0),
+                                    e.hdr.n_entries, e.hdr.n_buckets, e.hdr.n_sam_tokens,
+                                    is_pin ? "  [PINNED]" : "", is_act ? "  [ACTIVE]" : "");
+                    }
+                }
+                continue;
+            }
+            if (line == "/engram" || line.rfind("/engram ", 0) == 0) {
+                std::string arg = (line.size() > 8) ? line.substr(8) : "";
+                if (arg.empty()) {
+                    const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "auto"
+                                     : (ue_lib.mode == UserEngramLibMode::PINNED ? "pinned" : "off");
+                    std::printf("%s  [User-Engram: tryb=%s, aktywny=%s | Użycie: /engram <nazwa|auto|off|rescan>]%s\n",
+                                pal.think, mstr, ue_lib.active_name().c_str(), pal.rst);
+                } else if (arg == "off") {
+                    ue_lib.set_off();
+                    sync_active_user_engram(-1);
+                    std::printf("%s  ✓ User-Engram wyłączony (0 narzutu I/O i prefill)%s\n", pal.ok, pal.rst);
+                } else if (arg == "auto") {
+                    if (ue_lib.empty()) {
+                        std::printf("%s  [Brak plików .engram_delta w bibliotece]%s\n", pal.warn, pal.rst);
+                    } else {
+                        ue_lib.set_auto();
+                        std::printf("%s  ✓ User-Engram: tryb AUTO (%zu dokumentów)%s\n",
+                                    pal.ok, ue_lib.entries().size(), pal.rst);
+                    }
+                } else if (arg == "rescan") {
+                    if (ue_lib.source_dir.empty()) {
+                        std::printf("%s  [Nie podano --user-engram-dir]%s\n", pal.warn, pal.rst);
+                    } else {
+                        const int n = ue_lib.scan_directory(ue_lib.source_dir, decode_tok_fn);
+                        std::printf("%s  ✓ Odświeżono katalog %s (%d plików .engram_delta)%s\n",
+                                    pal.ok, ue_lib.source_dir.c_str(), n, pal.rst);
+                    }
+                } else if (ue_lib.pin_by_name(arg)) {
+                    sync_active_user_engram(ue_lib.pinned_idx);
+                    std::printf("%s  ✓ Przełączono User-Engram na: %s (bez restartu silnika)%s\n",
+                                pal.ok, ue_lib.active_name().c_str(), pal.rst);
+                } else {
+                    std::printf("%s  [Nie znaleziono dokumentu '%s' — wpisz /engrams aby zobaczyć listę]%s\n",
+                                pal.warn, arg.c_str(), pal.rst);
+                }
                 continue;
             }
             if (line == "/reset") {
@@ -1693,15 +1790,20 @@ int main(int argc, char **argv) {
 
             std::string user_payload = line;
             last_ue_inj = UserEngramInjectResult{};
-            if (rt.user_engram_enabled && ue_inject_chunks > 0 && ue_ctx_index.ready()) {
+            if (ue_lib.mode != UserEngramLibMode::OFF && !ue_lib.empty()) {
                 std::vector<std::string> prev_qs;
                 const std::size_t n_prev = std::min<std::size_t>(transcript.size(), 2);
                 for (std::size_t i = transcript.size() - n_prev; i < transcript.size(); ++i) {
                     prev_qs.push_back(transcript[i].first);
                 }
-                last_ue_inj = ue_ctx_index.retrieve(line, prev_qs, decode_tok_fn, ue_inject_chunks, ue_chunk_toks, ue_max_ctx, ue_min_score);
-                if (last_ue_inj.num_chunks > 0) {
-                    user_payload = last_ue_inj.formatted_block + "\n\n" + line;
+                const auto routed = ue_lib.route_query(line, prev_qs, decode_tok_fn,
+                                                       ue_inject_chunks, ue_chunk_toks, ue_max_ctx, ue_min_score, ue_min_gap);
+                if (routed.doc_idx >= 0) {
+                    sync_active_user_engram(routed.doc_idx);
+                    last_ue_inj = routed.inj;
+                    if (last_ue_inj.num_chunks > 0) {
+                        user_payload = last_ue_inj.formatted_block + "\n\n" + line;
+                    }
                 }
             }
 
@@ -1724,10 +1826,15 @@ int main(int argc, char **argv) {
         if (prompt.empty()) prompt = "Jaka jest stolica województwa świętokrzyskiego i łódzkiego? Odpowiedz krótko po polsku.";
         std::string user_payload = prompt;
         last_ue_inj = UserEngramInjectResult{};
-        if (rt.user_engram_enabled && ue_inject_chunks > 0 && ue_ctx_index.ready()) {
-            last_ue_inj = ue_ctx_index.retrieve(prompt, {}, decode_tok_fn, ue_inject_chunks, ue_chunk_toks, ue_max_ctx, ue_min_score);
-            if (last_ue_inj.num_chunks > 0) {
-                user_payload = last_ue_inj.formatted_block + "\n\n" + prompt;
+        if (ue_lib.mode != UserEngramLibMode::OFF && !ue_lib.empty()) {
+            const auto routed = ue_lib.route_query(prompt, {}, decode_tok_fn,
+                                                   ue_inject_chunks, ue_chunk_toks, ue_max_ctx, ue_min_score, ue_min_gap);
+            if (routed.doc_idx >= 0) {
+                sync_active_user_engram(routed.doc_idx);
+                last_ue_inj = routed.inj;
+                if (last_ue_inj.num_chunks > 0) {
+                    user_payload = last_ue_inj.formatted_block + "\n\n" + prompt;
+                }
             }
         }
         std::string full;
