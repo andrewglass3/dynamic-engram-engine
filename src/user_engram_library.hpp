@@ -280,6 +280,8 @@ public:
                                           "\n---\n" +
                                           strip_outer_tags(trimmed_main.formatted_block) +
                                           "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+                out.inj.chunks = notes_res.chunks;
+                out.inj.chunks.insert(out.inj.chunks.end(), trimmed_main.chunks.begin(), trimmed_main.chunks.end());
                 out.inj.num_chunks = notes_res.num_chunks + trimmed_main.num_chunks;
                 out.inj.total_tokens = notes_res.total_tokens + trimmed_main.total_tokens;
                 out.inj.window_tokens = window_toks;

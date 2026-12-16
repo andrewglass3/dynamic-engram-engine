@@ -23,5 +23,19 @@ target_include_directories(dynamic_engram_smoke_test PRIVATE src)
 target_compile_options(dynamic_engram_smoke_test PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(dynamic_engram_smoke_test PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
 
+add_executable(exp5_deltanet_state_arith
+    tools/exp5_deltanet_state_arith.cpp
+)
+target_include_directories(exp5_deltanet_state_arith PRIVATE src)
+target_compile_options(exp5_deltanet_state_arith PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(exp5_deltanet_state_arith PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+
+add_executable(exp5b_qsa_kv_splice
+    tools/exp5b_qsa_kv_splice.cpp
+)
+target_include_directories(exp5b_qsa_kv_splice PRIVATE src)
+target_compile_options(exp5b_qsa_kv_splice PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(exp5b_qsa_kv_splice PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+
 enable_testing()
 add_test(NAME dynamic_engram_smoke COMMAND dynamic_engram_smoke_test)

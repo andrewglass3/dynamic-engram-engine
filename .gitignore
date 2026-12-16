@@ -11,6 +11,7 @@ build/
 *.n100df2
 *.n100state
 *.engram_delta
+*.qsa_kv
 *.profile
 
 # Temporary / IDE / Python artifacts

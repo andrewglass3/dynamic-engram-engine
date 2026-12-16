@@ -6,6 +6,7 @@
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
+#include "user_engram_qsa_kv.hpp"
 #include "user_engram_surprise.hpp"
 
 #include <cassert>
@@ -618,7 +619,57 @@ int main() {
         assert(!std::filesystem::exists(auto_path));
         assert(lib_restarted.remove_by_path(auto_path));
 
-        std::printf("[15/15] Experiment #4 Surprise-Delta Engram OK (NLL gate, secret guard, dedup, cap=5, AUTO recall & [auto] rm)\n");
+        std::printf("[15/16] Experiment #4 Surprise-Delta Engram OK (NLL gate, secret guard, dedup, cap=5, AUTO recall & [auto] rm)\n");
+    }
+
+    // 16. v0.6 Zero-Prefill QSA KV-Splice: companion .qsa_kv append/load, model-version guard & chunk metadata
+    {
+        assert(qsa_kv_companion_path("/home/marcin/engrams/stiga_3256p.engram_delta") ==
+               "/home/marcin/engrams/stiga_3256p.qsa_kv");
+        const std::string qsa_test_path = lib_dir + "/test_splice.qsa_kv";
+        constexpr uint32_t TEST_VOCAB = 248320U;
+        constexpr uint32_t TEST_GQA   = 10U;
+        constexpr int KVH  = Qwen4MoeRuntime::GQA_KV_HEADS;
+        constexpr int HDIM = Qwen4MoeRuntime::GQA_HDIM;
+
+        auto make_dummy_blk = [&](uint64_t key, int ntoks, int8_t seed) {
+            QsaKvBlock b;
+            b.chunk_key = key;
+            b.n_gqa = static_cast<int>(TEST_GQA);
+            b.n_toks = ntoks;
+            b.k_pre_rope.resize(TEST_GQA);
+            b.k_scale.resize(TEST_GQA);
+            b.v_data.resize(TEST_GQA);
+            b.v_scale.resize(TEST_GQA);
+            for (uint32_t g = 0; g < TEST_GQA; ++g) {
+                b.k_pre_rope[g].assign(static_cast<std::size_t>(ntoks) * KVH * HDIM, static_cast<int8_t>(seed + static_cast<int8_t>(g)));
+                b.k_scale[g].assign(static_cast<std::size_t>(ntoks) * KVH, gguf_f32_to_f16(0.025f));
+                b.v_data[g].assign(static_cast<std::size_t>(ntoks) * KVH * HDIM, static_cast<int8_t>(seed - static_cast<int8_t>(g)));
+                b.v_scale[g].assign(static_cast<std::size_t>(ntoks) * KVH, gguf_f32_to_f16(0.050f));
+            }
+            return b;
+        };
+
+        const uint64_t k1 = qsa_kv_hash_key("chunk_alpha");
+        const uint64_t k2 = qsa_kv_hash_key("chunk_beta");
+        const QsaKvBlock b1 = make_dummy_blk(k1, 16, 17);
+        const QsaKvBlock b2 = make_dummy_blk(k2, 24, 42);
+        assert(qsa_kv_append_chunk(qsa_test_path, b1, TEST_VOCAB));
+        assert(qsa_kv_append_chunk(qsa_test_path, b2, TEST_VOCAB));
+
+        // On-demand load of chunk #2 (skips chunk #1 via seekg) -> bit-exact match
+        QsaKvBlock loaded{};
+        assert(qsa_kv_load_chunk(qsa_test_path, k2, 24, TEST_VOCAB, TEST_GQA, loaded));
+        assert(loaded.n_toks == 24 && loaded.k_pre_rope[9][0] == static_cast<int8_t>(42 + 9));
+        assert(loaded.v_data[3][10] == static_cast<int8_t>(42 - 3));
+        // Wrong vocab_size (different model) -> safely rejected
+        assert(!qsa_kv_load_chunk(qsa_test_path, k2, 24, TEST_VOCAB + 1U, TEST_GQA, loaded));
+        // Wrong token count -> safely rejected
+        assert(!qsa_kv_load_chunk(qsa_test_path, k2, 25, TEST_VOCAB, TEST_GQA, loaded));
+        // Verify UserEngramInjectResult exposes per-chunk doc_name metadata
+        assert(!r_fuse.inj.chunks.empty());
+        assert(r_fuse.inj.chunks.size() == static_cast<std::size_t>(r_fuse.inj.num_chunks));
+        std::printf("[16/16] Zero-Prefill QSA KV-Splice (.qsa_kv append/seek-load, version guard, chunk meta) OK\n");
     }
 
     std::filesystem::remove(delta_path, ec);

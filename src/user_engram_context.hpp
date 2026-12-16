@@ -19,8 +19,14 @@
 
 namespace n100 {
 
+struct UserEngramChunkSlice {
+    std::string doc_name;
+    std::string text;
+};
+
 struct UserEngramInjectResult {
     std::string formatted_block;
+    std::vector<UserEngramChunkSlice> chunks;
     int num_chunks = 0;
     int total_tokens = 0;
     int window_tokens = 0;
@@ -433,17 +439,20 @@ public:
             const int s = chosen_ranges[ci].start;
             const int e = chosen_ranges[ci].end;
             const std::string pg = find_page_tag(chosen_ranges[ci].anchor);
+            std::string chunk_body;
             if (!doc_label.empty() || !pg.empty()) {
-                out += "[Źródło: ";
-                if (!doc_label.empty()) out += doc_label;
-                if (!doc_label.empty() && !pg.empty()) out += " | ";
-                if (!pg.empty()) out += pg;
-                out += "]\n";
+                chunk_body += "[Źródło: ";
+                if (!doc_label.empty()) chunk_body += doc_label;
+                if (!doc_label.empty() && !pg.empty()) chunk_body += " | ";
+                if (!pg.empty()) chunk_body += pg;
+                chunk_body += "]\n";
             }
             tot_toks += (e - s);
             for (int p = s; p < e; ++p) {
-                out += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
+                chunk_body += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
             }
+            out += chunk_body;
+            res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body)});
         }
         out += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
 
