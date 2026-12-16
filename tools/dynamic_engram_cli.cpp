@@ -258,6 +258,7 @@ int main(int argc, char **argv) {
             "  --load-state <name>   Wave 11A: Restore saved NVMe session snapshot (.n100state) at startup (<0.5 s!)\n"
             "  --ingest <txt|pdf>    Dynamic User-Engram: Stream document in B=256 windows (O(1) RAM) into .engram_delta\n"
             "  --precompile-qsa-kv   With --ingest: also precompile 10L QSA INT8 KV chunks into <name>.qsa_kv\n"
+            "  --moe-sem-thresh <F>  2-phase MoE Router Fingerprinting fallback threshold (default: 0.34, 0=off)\n"
             "  --save-engram <path>  Output .engram_delta path for --ingest\n"
             "  --ingest-overlap <N>  Token overlap between B=256 ingest windows (default: 48, range 32..64)\n"
             "  --engram-buckets <N>  Number of 4 KiB hash buckets in .engram_delta (default: 4096 = 16 MiB)\n"
@@ -300,6 +301,7 @@ int main(int argc, char **argv) {
     int ue_min_gap = -1;
     bool pdf_layout = true;
     bool precompile_qsa_kv = false;
+    float moe_sem_thresh = 0.34f;
     int dflash_hook_mode = 0;
     int dflash_verify_b = 4;
     std::string cache_path = model_path + ".hybrid25.n100cache";
@@ -368,6 +370,7 @@ int main(int argc, char **argv) {
         else if (a == "--pdf-layout")                       pdf_layout = true;
         else if (a == "--no-pdf-layout")                    pdf_layout = false;
         else if (a == "--precompile-qsa-kv")                precompile_qsa_kv = true;
+        else if (a == "--moe-sem-thresh" && i + 1 < argc)   moe_sem_thresh = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 1.0f);
         else if (a == "--probe-teal")                     probe_teal = true;
         else if (a == "--profile-dense")                  profile_dense = true;
         else if (a == "--prompt" && i + 1 < argc)         prompt = argv[++i];
@@ -544,28 +547,65 @@ int main(int argc, char **argv) {
             if (load_document_text_file(ingest_path, doc_text, pdf_layout, &doc_err)) {
                 const auto doc_toks = gguf.encode(doc_text);
                 const std::string qsa_path = qsa_kv_companion_path(save_engram_path);
+                const std::string fp_path  = moe_fp_companion_path(save_engram_path);
                 const std::string doc_stem = std::filesystem::path(save_engram_path).stem().string();
                 const int win = std::max(64, ue_chunk_toks);
                 const int n_tot = static_cast<int>(doc_toks.size());
                 int n_chunks = 0;
+                MoeFpIndex fp_idx;
+                std::error_code ec_rm;
+                std::filesystem::remove(qsa_path, ec_rm);
                 const double tq0 = Qwen4MoeRuntime::now_ms();
+                // Prime chat prefix (system + <|im_start|>user\n) once so precompiled QSA KV avoids pos=0 attention-sink distortion
+                // and matches live lazy-cached QSA KV + MoE router fingerprints identically.
+                std::string chat_pre;
+                if (!system_prompt.empty()) chat_pre += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+                chat_pre += "<|im_start|>user\n";
+                const auto pre_toks = gguf.encode(chat_pre);
+                const int pre_len = static_cast<int>(pre_toks.size());
+                rt.reset_state();
+                if (pre_len > 0 && pre_len + win + 64 < Qwen4MoeRuntime::QSA_TOP_K) {
+                    rt.prefill_tokens(pre_toks.data(), pre_len, 0, false, nullptr);
+                }
+                if (rt.dn_state_snap[0].size() != rt.dn_state.size()) {
+                    rt.dn_state_snap[0] = AlignedBuffer<uint16_t>(rt.dn_state.size(), false);
+                    rt.dn_conv_state_snap[0] = AlignedBuffer<float>(rt.dn_conv_state.size(), false);
+                }
+                std::memcpy(rt.dn_state_snap[0].data(), rt.dn_state.data(), rt.dn_state.byte_size());
+                std::memcpy(rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.data(), rt.dn_conv_state.byte_size());
+                std::vector<float> pre_ple_conv(rt.ple_conv_state.data(), rt.ple_conv_state.data() + rt.ple_conv_state.size());
                 for (int off = 0; off < n_tot; off += win) {
                     const int len = std::min(win, n_tot - off);
                     std::string body = "[Źródło: " + doc_stem + "]\n";
                     for (int j = 0; j < len; ++j) body += gguf.decode_token(doc_toks[static_cast<std::size_t>(off + j)]);
                     const std::string wrapped = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + body + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
                     const auto ctoks = gguf.encode(wrapped);
-                    if (ctoks.empty() || static_cast<int>(ctoks.size()) > Qwen4MoeRuntime::QSA_TOP_K) continue;
-                    rt.reset_state();
-                    rt.prefill_tokens(ctoks.data(), static_cast<int>(ctoks.size()), 0, false, nullptr);
+                    if (ctoks.empty() || pre_len + static_cast<int>(ctoks.size()) > Qwen4MoeRuntime::QSA_TOP_K) continue;
+                    std::memcpy(rt.dn_state.data(), rt.dn_state_snap[0].data(), rt.dn_state.byte_size());
+                    std::memcpy(rt.dn_conv_state.data(), rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.byte_size());
+                    std::memcpy(rt.ple_conv_state.data(), pre_ple_conv.data(), pre_ple_conv.size() * sizeof(float));
+                    for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
+                    rt.prefill_tokens(ctoks.data(), static_cast<int>(ctoks.size()), pre_len, false, nullptr);
+                    std::array<std::array<uint32_t, 256>, 40> lhits{};
+                    for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) lhits[static_cast<std::size_t>(l)] = rt.layers[static_cast<std::size_t>(l)].exp_profile_hits;
+                    MoeFpRecord frec{};
+                    frec.start_tok = off;
+                    frec.end_tok   = off + len;
+                    const MoeFpSig fsig = moe_fp_build_signature(lhits, static_cast<int>(ctoks.size()));
+                    std::memcpy(frec.top_ids, fsig.data(), MOE_FP_SIG_BYTES);
+                    fp_idx.records.push_back(frec);
+
                     const uint64_t key = qsa_kv_hash_key(wrapped);
-                    const auto blk = qsa_kv_extract_pre_rope(rt, 0, static_cast<int>(ctoks.size()), key);
+                    const auto blk = qsa_kv_extract_pre_rope(rt, pre_len, static_cast<int>(ctoks.size()), key);
                     if (qsa_kv_append_chunk(qsa_path, blk, static_cast<uint32_t>(rt.vocab_size))) ++n_chunks;
                 }
+                fp_idx.save_atomic(fp_path);
                 std::error_code ec;
                 const double qmib = static_cast<double>(std::filesystem::file_size(qsa_path, ec)) / (1024.0 * 1024.0);
-                std::printf("[QSA-KV PRECOMPILE] path=%s | chunks=%d | size=%.2f MiB | time=%.1f s\n",
-                            qsa_path.c_str(), n_chunks, qmib, (Qwen4MoeRuntime::now_ms() - tq0) / 1e3);
+                std::printf("[QSA-KV+MOE-FP PRECOMPILE] path=%s | chunks=%d | qsa=%.2f MiB | fp=%.1f KiB | time=%.1f s\n",
+                            qsa_path.c_str(), n_chunks, qmib,
+                            static_cast<double>(fp_idx.records.size() * sizeof(MoeFpRecord)) / 1024.0,
+                            (Qwen4MoeRuntime::now_ms() - tq0) / 1e3);
             }
         }
         return 0;
@@ -577,6 +617,7 @@ int main(int argc, char **argv) {
     int last_qsa_splice_total = 0;
     double last_qsa_splice_ms = 0.0;
     int last_qsa_lazy_saved = 0;
+    float last_moe_sem_score = 0.0f;
     auto decode_tok_fn = [&](int32_t id) { return gguf.decode_token(id); };
 
     auto sync_active_user_engram = [&](int target_idx) {
@@ -788,15 +829,19 @@ int main(int argc, char **argv) {
 
     auto run_turn = [&](const std::vector<int32_t> &in_toks, int &pos, bool stream_out,
                         PrefillSurpriseSlice *surprise_slice = nullptr,
-                        const std::function<void()> &on_after_prefill = nullptr) {
+                        const std::function<void()> &on_after_prefill = nullptr,
+                        bool prefill_already_done = false,
+                        double prefill_done_ms = 0.0) {
         g_stop_gen = 0;
         g_in_gen = 1;
         last_answer_text.clear();
         const double tp0 = Qwen4MoeRuntime::now_ms();
-        const int n_in = std::min<int>(static_cast<int>(in_toks.size()), std::max(0, max_seq - 1 - pos));
-        const bool show_pref_prog = (n_in >= (chat_mode && use_ansi ? 48 : 256));
+        const int n_in = prefill_already_done
+            ? static_cast<int>(in_toks.size())
+            : std::min<int>(static_cast<int>(in_toks.size()), std::max(0, max_seq - 1 - pos));
+        const bool show_pref_prog = (!prefill_already_done && n_in >= (chat_mode && use_ansi ? 48 : 256));
         const bool has_ue_ctx = (last_ue_inj.num_chunks > 0);
-        if (use_batch_prefill && !native_mode) {
+        if (!prefill_already_done && use_batch_prefill && !native_mode) {
             if (show_pref_prog && chat_mode && use_ansi && !json_chat) {
                 const std::string bar0 = n100_tui::make_bar(0.0, 16);
                 std::fprintf(stderr, "\r\033[38;2;96;165;250m  %s [%s]\033[0m \033[38;2;125;133;144m0/%d tok...\033[0m",
@@ -836,7 +881,7 @@ int main(int argc, char **argv) {
                               json_chat ? +prog_json : (show_pref_prog ? ((chat_mode && use_ansi) ? +prog_tui : +prog) : nullptr),
                               surprise_slice);
             pos += n_in;
-        } else {
+        } else if (!prefill_already_done) {
             for (int i = 0; i < n_in; ++i) {
                 const bool last = (i + 1 == n_in);
                 rt.forward_token(in_toks[static_cast<std::size_t>(i)], pos++, last);
@@ -849,7 +894,7 @@ int main(int argc, char **argv) {
                 }
             }
         }
-        const double pref_ms = Qwen4MoeRuntime::now_ms() - tp0;
+        const double pref_ms = prefill_already_done ? prefill_done_ms : (Qwen4MoeRuntime::now_ms() - tp0);
         if (on_after_prefill) on_after_prefill();
 
         std::vector<double> step_ms_per_tok;
@@ -1403,6 +1448,9 @@ int main(int argc, char **argv) {
                         } else if (last_qsa_lazy_saved > 0) {
                             std::printf(" · QSA-cached +%d", last_qsa_lazy_saved);
                         }
+                        if (last_moe_sem_score > 0.0f) {
+                            std::printf(" · MoE-sem (%.2f)", last_moe_sem_score);
+                        }
                     }
                     if (rt.engram_prune) {
                         const double mean_a = (tot_ep_alpha_cnt > 0) ? (sum_ep_alpha / tot_ep_alpha_cnt) : 0.0;
@@ -1442,6 +1490,9 @@ int main(int argc, char **argv) {
                                         last_qsa_splice_hits, last_qsa_splice_total, last_qsa_splice_ms);
                         } else if (last_qsa_lazy_saved > 0) {
                             std::printf(" · QSA-cached +%d", last_qsa_lazy_saved);
+                        }
+                        if (last_moe_sem_score > 0.0f) {
+                            std::printf(" · MoE-sem (%.2f)", last_moe_sem_score);
                         }
                     }
                     std::printf("%s\n", pal.rst);
@@ -1492,6 +1543,9 @@ int main(int argc, char **argv) {
                             last_qsa_splice_hits, last_qsa_splice_total, last_qsa_splice_ms);
             } else if (last_qsa_lazy_saved > 0) {
                 std::printf(" | QSA-cached +%d", last_qsa_lazy_saved);
+            }
+            if (last_moe_sem_score > 0.0f) {
+                std::printf(" | MoE-sem (%.2f)", last_moe_sem_score);
             }
             std::printf("\n");
         }
@@ -1570,12 +1624,12 @@ int main(int argc, char **argv) {
         }
     };
 
-    // Zero-Prefill QSA KV-Splice + Lazy Cache helper (v0.6-qsa-kv-splice)
-    auto resolve_qsa_kv_path = [&](const std::string &doc_name) -> std::string {
+    // Zero-Prefill QSA KV-Splice + Lazy Cache + MoE-FP helper (v0.6 + v0.8)
+    auto resolve_doc_delta_path = [&](const std::string &doc_name) -> std::string {
         for (const auto &e : ue_lib.entries()) {
-            if (e.name == doc_name) return qsa_kv_companion_path(e.path);
+            if (e.name == doc_name) return e.path;
         }
-        return (resolve_notes_dir() / (doc_name + ".qsa_kv")).string();
+        return (resolve_notes_dir() / (doc_name + ".engram_delta")).string();
     };
     auto prepare_ue_qsa_turn = [&](const std::string &pre_before_ue, const std::string &user_text,
                                    const std::string &post_user, int &pos_ref,
@@ -1614,8 +1668,11 @@ int main(int argc, char **argv) {
         }
 
         struct ChunkPrep {
+            std::string doc_path;
             std::string qpath;
             uint64_t key = 0;
+            int start_tok = 0;
+            int end_tok = 0;
             std::vector<int32_t> toks;
             QsaKvBlock blk;
             bool hit = false;
@@ -1630,9 +1687,12 @@ int main(int argc, char **argv) {
         for (const auto &c : last_ue_inj.chunks) {
             ChunkPrep cp;
             const std::string wrapped = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + c.text + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
-            cp.qpath = resolve_qsa_kv_path(c.doc_name);
-            cp.key   = qsa_kv_hash_key(wrapped);
-            cp.toks  = gguf.encode(wrapped);
+            cp.doc_path  = resolve_doc_delta_path(c.doc_name);
+            cp.qpath     = qsa_kv_companion_path(cp.doc_path);
+            cp.key       = qsa_kv_hash_key(wrapped);
+            cp.start_tok = c.start_tok;
+            cp.end_tok   = c.end_tok;
+            cp.toks      = gguf.encode(wrapped);
             active_ue_sam_tokens.insert(active_ue_sam_tokens.end(), cp.toks.begin(), cp.toks.end());
             total_chunk_toks += static_cast<int>(cp.toks.size());
             if (!cp.toks.empty() && qsa_kv_load_chunk(cp.qpath, cp.key, static_cast<int>(cp.toks.size()), v_sz, n_gqa, cp.blk)) {
@@ -1659,12 +1719,15 @@ int main(int argc, char **argv) {
             return;
         }
 
-        // Lazy Cache Path: normal prefill of chunks + question, then extract & append missing chunks to `.qsa_kv`
+        // Lazy Cache Path: normal prefill of chunks + question, then extract & append missing chunks to `.qsa_kv` + `.moe_fp`
         struct PendingSave {
+            std::string doc_path;
             std::string qpath;
             uint64_t key = 0;
             int abs_start = 0;
             int len = 0;
+            int start_tok = 0;
+            int end_tok = 0;
         };
         auto pending = std::make_shared<std::vector<PendingSave>>();
 
@@ -1675,7 +1738,7 @@ int main(int argc, char **argv) {
             const int len = static_cast<int>(cp.toks.size());
             out_toks.insert(out_toks.end(), cp.toks.begin(), cp.toks.end());
             if (!cp.hit && len > 0 && abs_start + len <= max_seq) {
-                pending->push_back(PendingSave{cp.qpath, cp.key, abs_start, len});
+                pending->push_back(PendingSave{cp.doc_path, cp.qpath, cp.key, abs_start, len, cp.start_tok, cp.end_tok});
             }
         }
         auto t_nl   = gguf.encode("\n");
@@ -1690,15 +1753,97 @@ int main(int argc, char **argv) {
         out_toks.insert(out_toks.end(), t_post.begin(), t_post.end());
 
         if (!pending->empty()) {
-            out_on_after_prefill = [&, pending, v_sz]() {
+            for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
+            const int tot_pref_n = static_cast<int>(out_toks.size());
+            out_on_after_prefill = [&, pending, v_sz, tot_pref_n]() {
+                std::array<std::array<uint32_t, 256>, 40> lhits{};
+                for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) lhits[static_cast<std::size_t>(l)] = rt.layers[static_cast<std::size_t>(l)].exp_profile_hits;
+                const MoeFpSig lazy_sig = moe_fp_build_signature(lhits, tot_pref_n);
                 for (const auto &ps : *pending) {
                     const auto blk = qsa_kv_extract_pre_rope(rt, ps.abs_start, ps.len, ps.key);
                     if (qsa_kv_append_chunk(ps.qpath, blk, v_sz)) {
                         ++last_qsa_lazy_saved;
                     }
+                    if (ps.end_tok > ps.start_tok) {
+                        if (moe_fp_append_record(moe_fp_companion_path(ps.doc_path), ps.start_tok, ps.end_tok, lazy_sig)) {
+                            ue_lib.reload_moe_fp_for_path(ps.doc_path);
+                        }
+                    }
                 }
             };
         }
+    };
+
+    // 2-Phase Semantic MoE Router Fallback (Exp #8 + #8b):
+    // Runs ONLY when fast IDF returned 0 hits AND `.moe_fp` signatures exist.
+    // On miss -> 0 ms wasted (prefill already done). On hit -> 1 ms rollback + splice DOC BEFORE Q_full (3/3 guaranteed!).
+    auto run_turn_with_moe_fallback = [&](const std::string &pre_before_ue, const std::string &user_text,
+                                          const std::string &post_user, int &pos_ref,
+                                          bool want_surprise, PrefillSurpriseSlice &surprise_slice) {
+        last_moe_sem_score = 0.0f;
+        std::vector<int32_t> turn_toks;
+        std::function<void()> on_after_prefill;
+        prepare_ue_qsa_turn(pre_before_ue, user_text, post_user, pos_ref, turn_toks, want_surprise, surprise_slice, on_after_prefill);
+
+        const bool try_moe_fb = (last_ue_inj.num_chunks == 0 &&
+                                 ue_lib.mode != UserEngramLibMode::OFF &&
+                                 ue_lib.has_any_moe_fp() &&
+                                 moe_sem_thresh > 0.0f &&
+                                 !native_mode && use_batch_prefill);
+        if (!try_moe_fb) {
+            run_turn(turn_toks, pos_ref, true, want_surprise ? &surprise_slice : nullptr, on_after_prefill);
+            return;
+        }
+
+        // Save lightweight rollback state before prefilling Q (reuses existing dn_state_snap[0] -> 0 extra RAM!)
+        const int pos_before = pos_ref;
+        const int mtp_valid_before = rt.mtp.kv_valid_start;
+        const bool had_trunk_h = rt.has_last_trunk_h;
+        if (rt.dn_state_snap[0].size() != rt.dn_state.size()) {
+            rt.dn_state_snap[0] = AlignedBuffer<uint16_t>(rt.dn_state.size(), false);
+            rt.dn_conv_state_snap[0] = AlignedBuffer<float>(rt.dn_conv_state.size(), false);
+        }
+        std::memcpy(rt.dn_state_snap[0].data(), rt.dn_state.data(), rt.dn_state.byte_size());
+        std::memcpy(rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.data(), rt.dn_conv_state.byte_size());
+        std::vector<float> saved_ple_conv(rt.ple_conv_state.data(), rt.ple_conv_state.data() + rt.ple_conv_state.size());
+        std::vector<float> saved_trunk_h(rt.last_trunk_h.data(), rt.last_trunk_h.data() + rt.last_trunk_h.size());
+
+        for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
+        const double tp0 = Qwen4MoeRuntime::now_ms();
+        const int n_in = std::min<int>(static_cast<int>(turn_toks.size()), std::max(0, max_seq - 1 - pos_ref));
+        rt.prefill_tokens(turn_toks.data(), n_in, pos_ref, true, nullptr, want_surprise ? &surprise_slice : nullptr);
+        const double pref_ms = Qwen4MoeRuntime::now_ms() - tp0;
+        pos_ref += n_in;
+
+        std::array<std::array<uint32_t, 256>, 40> qhits{};
+        for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) qhits[static_cast<std::size_t>(l)] = rt.layers[static_cast<std::size_t>(l)].exp_profile_hits;
+        const MoeFpSig q_sig = moe_fp_build_signature(qhits, n_in);
+        float sem_sc = 0.0f;
+        const auto routed = ue_lib.route_semantic_moe(q_sig, decode_tok_fn, moe_sem_thresh, &sem_sc);
+
+        if (routed.doc_idx < 0 || routed.inj.num_chunks <= 0) {
+            // Miss -> 0 ms wasted! Continue directly to decode from already-computed logits
+            run_turn(turn_toks, pos_ref, true, nullptr, nullptr, true, pref_ms);
+            return;
+        }
+
+        // Semantic Hit! Rollback to pos_before (~1 ms), splice DOC BEFORE Q_full (3/3 guaranteed per Exp #8b!)
+        std::memcpy(rt.dn_state.data(), rt.dn_state_snap[0].data(), rt.dn_state.byte_size());
+        std::memcpy(rt.dn_conv_state.data(), rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.byte_size());
+        std::memcpy(rt.ple_conv_state.data(), saved_ple_conv.data(), saved_ple_conv.size() * sizeof(float));
+        std::memcpy(rt.last_trunk_h.data(), saved_trunk_h.data(), saved_trunk_h.size() * sizeof(float));
+        rt.has_last_trunk_h = had_trunk_h;
+        rt.mtp.kv_valid_start = mtp_valid_before;
+        pos_ref = pos_before;
+
+        sync_active_user_engram(routed.doc_idx);
+        last_ue_inj = routed.inj;
+        last_moe_sem_score = sem_sc;
+        surprise_slice = PrefillSurpriseSlice{};
+        std::vector<int32_t> turn_toks2;
+        std::function<void()> on_after2;
+        prepare_ue_qsa_turn(pre_before_ue, user_text, post_user, pos_ref, turn_toks2, want_surprise, surprise_slice, on_after2);
+        run_turn(turn_toks2, pos_ref, true, want_surprise ? &surprise_slice : nullptr, on_after2);
     };
 
     // Persistent NVMe cache for system_prompt prefix (~20 ms load instead of ~7-9 s prefill on every start / /reset)
@@ -2435,12 +2580,9 @@ int main(int argc, char **argv) {
             PrefillSurpriseSlice surprise_slice{};
             const bool want_surprise = (!surprise_gate.cap_reached() &&
                                         passes_declarative_prefilter(line, surprise_gate.cfg));
-            std::vector<int32_t> turn_toks;
-            std::function<void()> on_after_prefill;
-            prepare_ue_qsa_turn(pre_before_ue, line, post_user, pos, turn_toks, want_surprise, surprise_slice, on_after_prefill);
             if (no_think) { std::printf("\n%s● Qwen4-57B%s\n", pal.asst, pal.rst); std::fflush(stdout); }
             else          { std::printf("\n"); std::fflush(stdout); }
-            run_turn(turn_toks, pos, true, want_surprise ? &surprise_slice : nullptr, on_after_prefill);
+            run_turn_with_moe_fallback(pre_before_ue, line, post_user, pos, want_surprise, surprise_slice);
             if (want_surprise) try_auto_learn_fact(line, surprise_slice);
             transcript.push_back({line, last_answer_text});
         }
@@ -2470,16 +2612,9 @@ int main(int argc, char **argv) {
         PrefillSurpriseSlice surprise_slice{};
         const bool want_surprise = (!user_engram_dir.empty() && !surprise_gate.cap_reached() &&
                                     passes_declarative_prefilter(prompt, surprise_gate.cfg));
-        std::vector<int32_t> toks;
-        std::function<void()> on_after_prefill;
-        const int pos_before_splice = pos;
-        prepare_ue_qsa_turn(pre_before_ue, prompt, post_user, pos, toks, want_surprise, surprise_slice, on_after_prefill);
-        std::printf("\n[GENERATION] Prompt tokens: %zu (+%d cached sys", toks.size(), pos_before_splice);
-        if (last_qsa_splice_hits > 0) {
-            std::printf(", +%d QSA-spliced in %.1f ms", pos - pos_before_splice, last_qsa_splice_ms);
-        }
-        std::printf(") | Generating up to %d tokens...\n--- OUTPUT START ---\n", max_gen);
-        run_turn(toks, pos, true, want_surprise ? &surprise_slice : nullptr, on_after_prefill);
+        std::printf("\n[GENERATION] (+%d cached sys) | Generating up to %d tokens...\n--- OUTPUT START ---\n",
+                    pos, max_gen);
+        run_turn_with_moe_fallback(pre_before_ue, prompt, post_user, pos, want_surprise, surprise_slice);
         if (want_surprise) try_auto_learn_fact(prompt, surprise_slice);
         if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
         std::printf("--- OUTPUT END ---\n");

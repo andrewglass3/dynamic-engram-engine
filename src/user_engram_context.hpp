@@ -22,6 +22,8 @@ namespace n100 {
 struct UserEngramChunkSlice {
     std::string doc_name;
     std::string text;
+    int start_tok = 0;
+    int end_tok = 0;
 };
 
 struct UserEngramInjectResult {
@@ -452,7 +454,7 @@ public:
                 chunk_body += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
             }
             out += chunk_body;
-            res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body)});
+            res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body), s, e});
         }
         out += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
 
@@ -460,6 +462,33 @@ public:
         res.num_chunks = static_cast<int>(chosen_ranges.size());
         res.total_tokens = tot_toks;
         res.window_tokens = eff_win;
+        return res;
+    }
+
+    // Decodes an explicit token range [start_tok, end_tok) (e.g. chosen by MoE Router Fingerprinting)
+    // into the exact same `UserEngramInjectResult` format used by IDF and QSA-splice!
+    UserEngramInjectResult extract_range(
+        int start_tok, int end_tok,
+        const std::function<std::string(int32_t)> &decode_fn,
+        const std::string &doc_label,
+        double score = 0.0) const {
+        UserEngramInjectResult res;
+        const int n_toks = static_cast<int>(sam_tokens_.size());
+        if (n_toks <= 0) return res;
+        const int s = std::clamp(start_tok, 0, n_toks);
+        const int e = std::clamp(end_tok, s, n_toks);
+        if (e <= s) return res;
+
+        std::string chunk_body;
+        if (!doc_label.empty()) chunk_body += "[Źródło: " + doc_label + "]\n";
+        for (int p = s; p < e; ++p) chunk_body += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
+
+        res.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + chunk_body + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+        res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body), s, e});
+        res.num_chunks = 1;
+        res.total_tokens = e - s;
+        res.window_tokens = e - s;
+        res.top_score = score;
         return res;
     }
 

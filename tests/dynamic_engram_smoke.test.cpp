@@ -708,7 +708,39 @@ int main() {
         const int n2 = qwen4_multi_source_sam_lookup(nullptr, 0, empty_v, empty_v, csam_reloaded.tokens, empty_v,
                                                      q_cs, 4, 5, out_s, &mlen, &src_id);
         assert(n2 == 5 && mlen == 4 && src_id == 4 && out_s[0] == 105 && out_s[4] == 109);
-        std::printf("[17/17] Experiment #6 Cross-Session & Engram-Seeded SAM OK (persist, secret guard, UE m=3, cross m=4)\n");
+        std::printf("[17/18] Experiment #6 Cross-Session & Engram-Seeded SAM OK (persist, secret guard, UE m=3, cross m=4)\n");
+    }
+
+    // 18. v0.8 MoE Router Fingerprinting (.moe_fp 160B signatures + semantic fallback routing)
+    {
+        assert(moe_fp_companion_path("/home/marcin/engrams/stiga_3256p.engram_delta") ==
+               "/home/marcin/engrams/stiga_3256p.moe_fp");
+        std::array<std::array<uint32_t, 256>, 40> hits_mech{}, hits_query_mech{}, hits_query_other{};
+        for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) {
+            for (int e = 10; e < 18; ++e) hits_mech[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 20;
+            for (int e = 10; e < 16; ++e) hits_query_mech[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 15;
+            for (int e = 200; e < 208; ++e) hits_query_other[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 20;
+        }
+        const MoeFpSig sig_mech  = moe_fp_build_signature(hits_mech, 32);
+        const MoeFpSig sig_q_ok  = moe_fp_build_signature(hits_query_mech, 20);
+        const MoeFpSig sig_q_bad = moe_fp_build_signature(hits_query_other, 20);
+        assert(moe_fp_overlap_score(sig_mech.data(), sig_q_ok.data()) >= 0.70f);
+        assert(moe_fp_overlap_score(sig_mech.data(), sig_q_bad.data()) < 0.05f);
+
+        // Attach .moe_fp to stiga entry in lib_restarted and verify semantic fallback routing
+        const std::string stiga_p = lib_dir + "/stiga_3256p.engram_delta";
+        assert(moe_fp_append_record(moe_fp_companion_path(stiga_p), 0, 120, sig_mech));
+        lib_restarted.reload_moe_fp_for_path(stiga_p);
+        assert(lib_restarted.has_any_moe_fp());
+
+        float matched_sc = 0.0f;
+        const auto r_sem_ok = lib_restarted.route_semantic_moe(sig_q_ok, dec, 0.34f, &matched_sc);
+        assert(r_sem_ok.doc_idx >= 0 && r_sem_ok.inj.num_chunks == 1 && matched_sc >= 0.70f);
+        assert(r_sem_ok.inj.chunks.size() == 1 && r_sem_ok.inj.chunks[0].doc_name == "stiga_3256p");
+
+        const auto r_sem_bad = lib_restarted.route_semantic_moe(sig_q_bad, dec, 0.34f, &matched_sc);
+        assert(r_sem_bad.doc_idx < 0 && r_sem_bad.inj.num_chunks == 0);
+        std::printf("[18/18] v0.8 MoE Router Fingerprinting (.moe_fp 160B save/load + semantic fallback) OK\n");
     }
 
     std::filesystem::remove(delta_path, ec);

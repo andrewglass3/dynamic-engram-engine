@@ -9,6 +9,7 @@
 
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
+#include "user_engram_moe_fp.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -28,6 +29,7 @@ struct UserEngramDocEntry {
     UserEngramHeader hdr{};
     std::size_t file_bytes = 0;
     UserEngramContextIndex ctx_index;
+    MoeFpIndex moe_fp;
 };
 
 struct UserEngramRouteResult {
@@ -99,6 +101,7 @@ public:
                 entries_[i].hdr = hdr;
                 entries_[i].file_bytes = fbytes;
                 entries_[i].ctx_index.build(sam_toks, decode_fn);
+                entries_[i].moe_fp.load(moe_fp_companion_path(path));
                 rebuild_global_idf();
                 return static_cast<int>(i);
             }
@@ -110,6 +113,7 @@ public:
         entry.hdr = hdr;
         entry.file_bytes = fbytes;
         entry.ctx_index.build(sam_toks, decode_fn);
+        entry.moe_fp.load(moe_fp_companion_path(path));
         entries_.push_back(std::move(entry));
         rebuild_global_idf();
         return static_cast<int>(entries_.size()) - 1;
@@ -300,6 +304,66 @@ public:
             out.inj = (max_chunks > 0) ? best_main_res : UserEngramInjectResult{};
             return out;
         }
+        return out;
+    }
+
+    bool has_any_moe_fp() const noexcept {
+        for (const auto &e : entries_) {
+            if (!e.moe_fp.empty()) return true;
+        }
+        return false;
+    }
+
+    void reload_moe_fp_for_path(const std::string &delta_path) {
+        for (auto &e : entries_) {
+            if (e.path == delta_path) {
+                e.moe_fp.load(moe_fp_companion_path(delta_path));
+                return;
+            }
+        }
+    }
+
+    // 2-Phase Semantic Fallback (Exp #8): routes a query using its 160-byte L12..L31 MoE router fingerprint
+    // when fast keyword/IDF found 0 matches (e.g., cross-lingual EN->PL or zero-keyword paraphrases).
+    UserEngramRouteResult route_semantic_moe(
+        const MoeFpSig &query_sig,
+        const std::function<std::string(int32_t)> &decode_fn,
+        float min_score = 0.28f,
+        float *matched_score_out = nullptr) const {
+        UserEngramRouteResult out;
+        if (matched_score_out) *matched_score_out = 0.0f;
+        if (mode == UserEngramLibMode::OFF || entries_.empty()) return out;
+
+        int best_doc = -1;
+        int best_rec = -1;
+        float best_sc = 0.0f;
+
+        auto eval_doc = [&](std::size_t idx) {
+            const auto &e = entries_[idx];
+            if (e.moe_fp.empty() || !e.ctx_index.ready()) return;
+            int ridx = -1;
+            float rsc = 0.0f;
+            if (e.moe_fp.best_match(query_sig, ridx, rsc) && rsc > best_sc) {
+                best_sc = rsc;
+                best_doc = static_cast<int>(idx);
+                best_rec = ridx;
+            }
+        };
+
+        if (mode == UserEngramLibMode::PINNED) {
+            if (pinned_idx >= 0 && static_cast<std::size_t>(pinned_idx) < entries_.size()) {
+                eval_doc(static_cast<std::size_t>(pinned_idx));
+            }
+        } else {
+            for (std::size_t i = 0; i < entries_.size(); ++i) eval_doc(i);
+        }
+
+        if (best_doc < 0 || best_rec < 0 || best_sc < min_score) return out;
+        if (matched_score_out) *matched_score_out = best_sc;
+        const auto &doc = entries_[static_cast<std::size_t>(best_doc)];
+        const auto &rec = doc.moe_fp.records[static_cast<std::size_t>(best_rec)];
+        out.doc_idx = best_doc;
+        out.inj = doc.ctx_index.extract_range(rec.start_tok, rec.end_tok, decode_fn, doc.name, static_cast<double>(best_sc));
         return out;
     }
 
