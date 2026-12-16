@@ -16,6 +16,7 @@
 #include "qwen4_moe_cache.hpp"
 #include "qwen4_mtp.hpp"
 #include "user_engram_delta.hpp"
+#include "user_engram_surprise.hpp"
 
 #include <algorithm>
 #include <array>
@@ -3111,10 +3112,57 @@ struct Qwen4MoeRuntime {
         return st;
     }
 
+    // Computes exact token NLL = -log P(target_tok | h_ptr) using the 1-bit sieve + exact target row dot.
+    // Reuses `batch_logits[0]` as scratch (0 extra RAM, ~4 ms/tok, called ONLY on Stage-1 declarative facts).
+    float compute_token_nll_from_h(const float *h_ptr, int32_t target_tok) {
+        if (!h_ptr || target_tok < 0 || target_tok >= vocab_size || !output_ram.data()) return 0.0f;
+        alignas(32) float mx[D_MODEL];
+        qwen4_hc_mix(h_ptr, hc_head_norm.data(), nullptr, 0,
+                     hc_head_down_ram.data(), t_hc_hd, hc_head_up_ram.data(), t_hc_hu,
+                     nullptr, 0, D_MODEL, HC_MULT, HC_LR, rms_eps, mx, nullptr, num_threads);
+        float *lp = batch_logits[0].data();
+        if (use_1bit_lm_head && lm_1bit_sieve.loaded) {
+            if (output_type == 8) {
+                lm_1bit_sieve.forward_q8_0_1bit_sieve(output_ram.data(), mx, lp, num_threads, sieve_k_cand);
+            } else {
+                lm_1bit_sieve.forward_q6k_1bit_sieve(output_ram.data(), mx, lp, num_threads, sieve_k_cand);
+            }
+        } else {
+            gemv_ggml_avx2(output_ram.data(), output_type, mx, lp, vocab_size, D_MODEL, num_threads);
+        }
+
+        float z_target = lp[target_tok];
+        if (z_target <= -1e8f) {
+            // Target token fell outside Top-4096 sieve (sentinel is -1e9f) -> exact single-row dot (~2 us)
+            alignas(32) float row_f32[D_MODEL];
+            const std::size_t out_rb = ggml_row_bytes(output_type, D_MODEL);
+            dequant_row_ggml(output_ram.data() + static_cast<std::size_t>(target_tok) * out_rb,
+                             output_type, row_f32, D_MODEL);
+            double dot = 0.0;
+            for (int d = 0; d < D_MODEL; ++d) dot += static_cast<double>(row_f32[d]) * static_cast<double>(mx[d]);
+            z_target = static_cast<float>(dot);
+            lp[target_tok] = z_target;
+        }
+
+        float max_z = z_target;
+        for (int i = 0; i < vocab_size; ++i) {
+            if (lp[i] > max_z) max_z = lp[i];
+        }
+        double sum_exp = 0.0;
+        for (int i = 0; i < vocab_size; ++i) {
+            if (lp[i] > -1e8f) {
+                sum_exp += std::exp(static_cast<double>(lp[i] - max_z));
+            }
+        }
+        const double lse = static_cast<double>(max_z) + std::log(std::max(sum_exp, 1e-12));
+        return static_cast<float>(std::max(0.0, lse - static_cast<double>(z_target)));
+    }
+
     // Fast Hybrid Prefill (Zero-Copy iGPU B<=64 when ready + CPU B=4 tail) + Automatic MTP blk.40 KV Priming!
     Qwen4StepStats prefill_tokens(
         const int32_t *toks, int n_toks, int start_pos, bool compute_last_logit = true,
-        void (*progress_cb)(int done, int total, double elapsed_ms) = nullptr) {
+        void (*progress_cb)(int done, int total, double elapsed_ms) = nullptr,
+        PrefillSurpriseSlice *surprise_out = nullptr) {
         Qwen4StepStats tot{};
         const double t0 = now_ms();
         const std::size_t te_rb = ggml_row_bytes(tok_embd_type, D_MODEL);
@@ -3205,6 +3253,18 @@ struct Qwen4MoeRuntime {
                 if (want_df && !igpu_df_aux.empty()) {
                     dflash2.commit_target_hidden(igpu_df_aux.data(), ch, start_pos + off, num_threads);
                 }
+                if (surprise_out && surprise_out->rel_end > surprise_out->rel_start + 1 &&
+                    surprise_out->count < surprise_out->max_eval_tokens) {
+                    const int s_lo = std::max(off, surprise_out->rel_start);
+                    const int s_hi = std::min(off + ch, surprise_out->rel_end - 1);
+                    for (int idx = s_lo; idx < s_hi && surprise_out->count < surprise_out->max_eval_tokens; ++idx) {
+                        const float *h_i = igpu_h_chunk.data() + static_cast<std::size_t>(idx - off) * HC_DIM;
+                        const double nll = static_cast<double>(compute_token_nll_from_h(h_i, toks[idx + 1]));
+                        surprise_out->sum_nll += nll;
+                        if (nll > surprise_out->peak_nll) surprise_out->peak_nll = nll;
+                        surprise_out->count++;
+                    }
+                }
                 if (prefill_prof.enabled) { prefill_prof.mtp_prime_ms += (now_ms() - tmtp0); prefill_prof.n_igpu_chunks++; }
                 off += ch;
             } else {
@@ -3215,6 +3275,18 @@ struct Qwen4MoeRuntime {
                 tot.total_ms += s.total_ms; tot.dense_ms += s.dense_ms; tot.hc_ms += s.hc_ms;
                 tot.ple_ms += s.ple_ms; tot.moe_cpu_ms += s.moe_cpu_ms; tot.io_wait_ms += s.io_wait_ms;
                 tot.lm_head_ms += s.lm_head_ms; tot.hot_expert_hits += s.hot_expert_hits; tot.cold_expert_reads += s.cold_expert_reads;
+                if (surprise_out && surprise_out->rel_end > surprise_out->rel_start + 1 &&
+                    surprise_out->count < surprise_out->max_eval_tokens) {
+                    const int s_lo = std::max(off, surprise_out->rel_start);
+                    const int s_hi = std::min(off + ch, surprise_out->rel_end - 1);
+                    for (int idx = s_lo; idx < s_hi && surprise_out->count < surprise_out->max_eval_tokens; ++idx) {
+                        const float *h_i = batch_h_nextn[idx - off].data();
+                        const double nll = static_cast<double>(compute_token_nll_from_h(h_i, toks[idx + 1]));
+                        surprise_out->sum_nll += nll;
+                        if (nll > surprise_out->peak_nll) surprise_out->peak_nll = nll;
+                        surprise_out->count++;
+                    }
+                }
                 if (mtp.loaded) {
                     const double tmtp0 = prefill_prof.enabled ? now_ms() : 0.0;
                     std::vector<float> tmp_h(static_cast<std::size_t>(ch) * HC_DIM);

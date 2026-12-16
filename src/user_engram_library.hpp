@@ -240,7 +240,7 @@ public:
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             const auto &e = entries_[i];
             if (!e.ctx_index.ready()) continue;
-            const bool is_notes = (e.name == "session_notes");
+            const bool is_notes = (e.name == "session_notes" || e.name == "auto_learned");
             const int req_chunks = is_notes ? 1 : std::max(1, max_chunks);
             const auto r = e.ctx_index.retrieve(
                 current_query, recent_user_queries, decode_fn,
@@ -249,8 +249,10 @@ public:
             if (r.num_chunks <= 0) continue;
 
             if (is_notes) {
-                notes_idx = static_cast<int>(i);
-                notes_res = r;
+                if (notes_idx < 0 || r.top_score > notes_res.top_score) {
+                    notes_idx = static_cast<int>(i);
+                    notes_res = r;
+                }
             } else if (r.top_score > best_main_score) {
                 best_main_score = r.top_score;
                 best_main_idx = static_cast<int>(i);

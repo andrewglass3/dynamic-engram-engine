@@ -6,6 +6,7 @@
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
+#include "user_engram_surprise.hpp"
 
 #include <cassert>
 #include <cmath>
@@ -551,7 +552,73 @@ int main() {
         assert(epub_out.find("Luz zaworowy 0.15 mm") != std::string::npos);
         assert(epub_out.find("p{}") == std::string::npos);
 
-        std::printf("[14/14] Offline multi-format extractors OK (.csv, .docx, .odt, .epub + XML/UTF-8 entities)\n");
+        std::printf("[14/15] Offline multi-format extractors OK (.csv, .docx, .odt, .epub + XML/UTF-8 entities)\n");
+    }
+
+    // 15. Experiment #4: Surprise-Delta Engram (NLL threshold, prefilter/secret guard, dedup, session cap, /notes [auto] rm)
+    {
+        SurpriseGateSession sg;
+        std::vector<std::string> existing;
+
+        // Questions, commands, and secrets/PII must be blocked before NLL
+        assert(!passes_declarative_prefilter("Jaki olej silnikowy do ST 3256 P?", sg.cfg));
+        assert(!passes_declarative_prefilter("/notes", sg.cfg));
+        assert(!passes_declarative_prefilter("Moje haslo do routera 192.168.1.1 to Tajne9999.", sg.cfg));
+
+        const std::string f1 = "Kociol Viessmann Vitodens 200-W ma cisnienie robocze 1.8 bar i zawor bezpieczenstwa 3.0 bar.";
+        // Below NLL surprise threshold -> rejected
+        auto d_low = sg.evaluate_and_commit_slot(f1, 1.10, 2.00, 18, existing);
+        assert(!d_low.should_save && d_low.reject_reason == "below_surprise_threshold");
+        assert(sg.saves_this_session == 0);
+
+        // Above NLL surprise threshold -> saved
+        auto d_ok = sg.evaluate_and_commit_slot(f1, 3.40, 6.20, 18, existing);
+        assert(d_ok.should_save && sg.saves_this_session == 1);
+        existing.push_back(d_ok.cleaned_fact);
+
+        // Duplicate fact -> rejected
+        auto d_dup = sg.evaluate_and_commit_slot(f1, 3.80, 6.50, 18, existing);
+        assert(!d_dup.should_save && d_dup.reject_reason == "duplicate_fact");
+        assert(sg.saves_this_session == 1);
+
+        // Fill remaining 4 session slots (total 5) with distinct facts -> 6th must hit session_cap_reached
+        const std::vector<std::string> distinct_facts = {
+            "Falownik serwerowni Delta-200 pracuje na napieciu 230 V i czestotliwosci 50 Hz.",
+            "Router Mikrotik RB5009 ma adres bramy 192.168.88.1 oraz port WireGuard 51820.",
+            "Klimatyzator Daikin FTXM35R wymaga czynnika R32 w ilosci 0.76 kg.",
+            "Akumulator AGM Banner-95Ah ladujemy pradem 9.5 A do napiecia 14.4 V."
+        };
+        for (const std::string &fk : distinct_facts) {
+            auto dk = sg.evaluate_and_commit_slot(fk, 3.10, 5.40, 15, existing);
+            assert(dk.should_save);
+            existing.push_back(dk.cleaned_fact);
+        }
+        assert(sg.cap_reached());
+        auto d_cap = sg.evaluate_and_commit_slot("Pompa Grundfos Alpha2-25 ma moc 18 W i przeplyw 2.4 m3.", 4.0, 7.0, 12, existing);
+        assert(!d_cap.should_save && d_cap.reject_reason == "session_cap_reached");
+
+        // Persist [auto] fact to auto_learned.engram_delta, recall in AUTO mode, then delete via /notes rm flow
+        const std::string auto_path = lib_dir + "/auto_learned.engram_delta";
+        auto enc_fn = [&](const std::string &s) { return tok.encode(s); };
+        auto emb_fn = [&](const std::vector<int32_t> &, float *out_v) {
+            for (int d = 0; d < USER_ENGRAM_D_MODEL; ++d) out_v[d] = 0.01f;
+        };
+        std::string rerr;
+        assert(rewrite_session_notes_delta(auto_path, {d_ok.cleaned_fact}, enc_fn, emb_fn, 1, 128, &rerr));
+        assert(lib_restarted.add_file(auto_path, dec) >= 0);
+        const auto r_auto = lib_restarted.route_query("Jakie cisnienie robocze ma Vitodens 200-W?", {}, dec, 2, 180, 420, 4.5, 180);
+        assert(r_auto.doc_idx >= 0 && r_auto.inj.num_chunks >= 1);
+        assert(r_auto.inj.formatted_block.find("1.8 bar") != std::string::npos);
+
+        // Delete [auto] entry cleanly
+        auto auto_list = load_session_notes_from_delta(auto_path, dec);
+        assert(auto_list.size() == 1);
+        auto_list.clear();
+        assert(rewrite_session_notes_delta(auto_path, auto_list, enc_fn, emb_fn, 1, 128, &rerr));
+        assert(!std::filesystem::exists(auto_path));
+        assert(lib_restarted.remove_by_path(auto_path));
+
+        std::printf("[15/15] Experiment #4 Surprise-Delta Engram OK (NLL gate, secret guard, dedup, cap=5, AUTO recall & [auto] rm)\n");
     }
 
     std::filesystem::remove(delta_path, ec);

@@ -741,7 +741,8 @@ int main(int argc, char **argv) {
         std::signal(SIGINT, handle_sigint_chat);
     }
 
-    auto run_turn = [&](const std::vector<int32_t> &in_toks, int &pos, bool stream_out) {
+    auto run_turn = [&](const std::vector<int32_t> &in_toks, int &pos, bool stream_out,
+                        PrefillSurpriseSlice *surprise_slice = nullptr) {
         g_stop_gen = 0;
         g_in_gen = 1;
         last_answer_text.clear();
@@ -786,7 +787,8 @@ int main(int argc, char **argv) {
                 }
             };
             rt.prefill_tokens(in_toks.data(), n_in, pos, true,
-                              json_chat ? +prog_json : (show_pref_prog ? ((chat_mode && use_ansi) ? +prog_tui : +prog) : nullptr));
+                              json_chat ? +prog_json : (show_pref_prog ? ((chat_mode && use_ansi) ? +prog_tui : +prog) : nullptr),
+                              surprise_slice);
             pos += n_in;
         } else {
             for (int i = 0; i < n_in; ++i) {
@@ -1445,6 +1447,61 @@ int main(int argc, char **argv) {
         }
     };
 
+    // Shared helpers for /remember, /notes ([manual] + [auto]), and passive Surprise-Delta consolidation
+    SurpriseGateSession surprise_gate;
+    auto resolve_notes_dir = [&]() -> std::filesystem::path {
+        if (!ue_lib.source_dir.empty()) return std::filesystem::path(ue_lib.source_dir);
+        const char *home = std::getenv("HOME");
+        return home ? (std::filesystem::path(home) / "engrams") : std::filesystem::path("/tmp/n100-engrams");
+    };
+    auto embed_note_tokens = [&](const std::vector<int32_t> &ntoks, float *out_vec) {
+        std::memset(out_vec, 0, Qwen4MoeRuntime::D_MODEL * sizeof(float));
+        const std::size_t te_rb = ggml_row_bytes(rt.tok_embd_type, Qwen4MoeRuntime::D_MODEL);
+        const float inv_n = 1.0f / static_cast<float>(std::max<std::size_t>(1, ntoks.size()));
+        for (int32_t tid : ntoks) {
+            if (tid < 0 || tid >= rt.vocab_size) continue;
+            alignas(32) float emb[Qwen4MoeRuntime::D_MODEL];
+            dequant_row_ggml(rt.tok_embd_ptr + static_cast<std::size_t>(tid) * te_rb,
+                             rt.tok_embd_type, emb, Qwen4MoeRuntime::D_MODEL);
+            for (int d = 0; d < Qwen4MoeRuntime::D_MODEL; ++d) out_vec[d] += emb[d] * inv_n;
+        }
+    };
+    auto try_auto_learn_fact = [&](const std::string &raw_user_text, const PrefillSurpriseSlice &sl) {
+        if (sl.count <= 0 || surprise_gate.cap_reached()) return;
+        const std::filesystem::path ndir = resolve_notes_dir();
+        const std::string manual_path = (ndir / "session_notes.engram_delta").string();
+        const std::string auto_path   = (ndir / "auto_learned.engram_delta").string();
+        std::vector<std::string> existing = load_session_notes_from_delta(manual_path, decode_tok_fn);
+        auto existing_auto = load_session_notes_from_delta(auto_path, decode_tok_fn);
+        existing.insert(existing.end(), existing_auto.begin(), existing_auto.end());
+
+        const auto dec = surprise_gate.evaluate_and_commit_slot(
+            raw_user_text, sl.mean_nll(), sl.peak_nll, sl.count, existing);
+        if (!dec.should_save) return;
+
+        const std::vector<int32_t> note_toks = gguf.encode("[NOTATKA] " + dec.cleaned_fact + "\n");
+        alignas(32) float ctx_vec[Qwen4MoeRuntime::D_MODEL]{};
+        embed_note_tokens(note_toks, ctx_vec);
+        std::string aerr;
+        if (!append_live_note_to_engram_delta(auto_path, note_toks, ctx_vec, rt.ple_cfg.eos_token_id, 1024, &aerr)) {
+            return;
+        }
+        const int idx = ue_lib.add_file(auto_path, decode_tok_fn, &aerr);
+        if (idx >= 0) {
+            if (ue_lib.mode == UserEngramLibMode::OFF) ue_lib.set_auto();
+            if (ue_lib.active_io_idx == idx || ue_lib.active_io_idx < 0) {
+                ue_lib.active_io_idx = -1;
+                sync_active_user_engram(idx);
+            }
+        }
+        if (!json_chat) {
+            std::printf("%s[AUTO-ENGRAM] Saved fact -> auto_learned.engram_delta (mean_nll=%.2f, peak=%.2f, %d/%d)%s\n",
+                        pal.think, dec.mean_nll, dec.peak_nll,
+                        surprise_gate.saves_this_session, surprise_gate.cfg.max_saves_per_session, pal.rst);
+            std::fflush(stdout);
+        }
+    };
+
     // Persistent NVMe cache for system_prompt prefix (~20 ms load instead of ~7-9 s prefill on every start / /reset)
     auto load_or_build_sysprompt_cache = [&](int &pos_ref, bool &sys_primed_ref, bool quiet) -> bool {
         sys_primed_ref = false;
@@ -1895,87 +1952,106 @@ int main(int argc, char **argv) {
             if (line == "/notes" || line.rfind("/notes ", 0) == 0) {
                 std::string arg = (line.size() > 7) ? line.substr(7) : "";
                 while (!arg.empty() && (arg.front() == ' ' || arg.front() == '\t')) arg.erase(arg.begin());
-                std::string notes_path;
-                if (!ue_lib.source_dir.empty()) {
-                    notes_path = (std::filesystem::path(ue_lib.source_dir) / "session_notes.engram_delta").string();
-                } else {
-                    const char *home = std::getenv("HOME");
-                    std::filesystem::path dir = home ? (std::filesystem::path(home) / ".cache" / "n100-engrams")
-                                                     : std::filesystem::path("/tmp/n100-engrams");
-                    notes_path = (dir / "session_notes.engram_delta").string();
-                }
+                const std::filesystem::path ndir = resolve_notes_dir();
+                const std::string manual_path = (ndir / "session_notes.engram_delta").string();
+                const std::string auto_path   = (ndir / "auto_learned.engram_delta").string();
 
-                auto notes = load_session_notes_from_delta(notes_path, decode_tok_fn);
-                auto embed_note_fn = [&](const std::vector<int32_t> &ntoks, float *out_vec) {
-                    std::memset(out_vec, 0, Qwen4MoeRuntime::D_MODEL * sizeof(float));
-                    const std::size_t te_rb = ggml_row_bytes(rt.tok_embd_type, Qwen4MoeRuntime::D_MODEL);
-                    const float inv_n = 1.0f / static_cast<float>(std::max<std::size_t>(1, ntoks.size()));
-                    for (int32_t tid : ntoks) {
-                        if (tid < 0 || tid >= rt.vocab_size) continue;
-                        alignas(32) float emb[Qwen4MoeRuntime::D_MODEL];
-                        dequant_row_ggml(rt.tok_embd_ptr + static_cast<std::size_t>(tid) * te_rb,
-                                         rt.tok_embd_type, emb, Qwen4MoeRuntime::D_MODEL);
-                        for (int d = 0; d < Qwen4MoeRuntime::D_MODEL; ++d) out_vec[d] += emb[d] * inv_n;
-                    }
-                };
+                auto manual_notes = load_session_notes_from_delta(manual_path, decode_tok_fn);
+                auto auto_notes   = load_session_notes_from_delta(auto_path, decode_tok_fn);
                 auto encode_note_fn = [&](const std::string &s) { return gguf.encode(s); };
-
-                if (arg.empty()) {
-                    if (notes.empty()) {
-                        std::printf("%s  [Brak zapisanych notatek w %s — użyj /remember <tekst>]%s\n",
-                                    pal.think, std::filesystem::path(notes_path).filename().c_str(), pal.rst);
-                    } else {
-                        std::printf("%s  Zapisane notatki (%zu w %s):%s\n",
-                                    pal.hdr, notes.size(), std::filesystem::path(notes_path).filename().c_str(), pal.rst);
-                        for (std::size_t i = 0; i < notes.size(); ++i) {
-                            std::printf("    %s%zu.%s %s\n", pal.user, i + 1, pal.rst, notes[i].c_str());
-                        }
-                        std::printf("%s  (Użyj /notes rm <nr> lub /notes clear aby usunąć)%s\n", pal.think, pal.rst);
-                    }
-                    continue;
-                }
-                if (arg == "clear") {
-                    std::string rerr;
-                    if (!rewrite_session_notes_delta(notes_path, {}, encode_note_fn, embed_note_fn,
-                                                     rt.ple_cfg.eos_token_id, 1024, &rerr)) {
-                        std::printf("%s  [Błąd /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
-                    } else {
-                        ue_lib.remove_by_path(notes_path);
-                        if (ue_lib.active_io_idx < 0) rt.disable_user_engram();
-                        std::printf("%s  ✓ Wyczyszczono wszystkie notatki sesyjne.%s\n", pal.ok, pal.rst);
-                    }
-                    continue;
-                }
-                if (arg.rfind("rm ", 0) == 0) {
-                    const int num = std::atoi(arg.substr(3).c_str());
-                    if (num < 1 || static_cast<std::size_t>(num) > notes.size()) {
-                        std::printf("%s  [Nieprawidłowy numer notatki: %d (dostępne 1..%zu)]%s\n",
-                                    pal.err, num, notes.size(), pal.rst);
-                        continue;
-                    }
-                    const std::string removed = notes[static_cast<std::size_t>(num - 1)];
-                    notes.erase(notes.begin() + (num - 1));
-                    std::string rerr;
-                    if (!rewrite_session_notes_delta(notes_path, notes, encode_note_fn, embed_note_fn,
-                                                     rt.ple_cfg.eos_token_id, 1024, &rerr)) {
-                        std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
-                        continue;
-                    }
-                    if (notes.empty()) {
-                        ue_lib.remove_by_path(notes_path);
+                auto reload_or_drop = [&](const std::string &p, bool now_empty) {
+                    if (now_empty) {
+                        ue_lib.remove_by_path(p);
                         if (ue_lib.active_io_idx < 0) rt.disable_user_engram();
                     } else {
-                        const int idx = ue_lib.add_file(notes_path, decode_tok_fn, &rerr);
+                        std::string aerr;
+                        const int idx = ue_lib.add_file(p, decode_tok_fn, &aerr);
                         if (idx >= 0 && (ue_lib.active_io_idx == idx || ue_lib.active_io_idx < 0)) {
                             ue_lib.active_io_idx = -1;
                             sync_active_user_engram(idx);
                         }
                     }
-                    std::printf("%s  ✓ Usunięto notatkę #%d (pozostało %zu): %s%s\n",
-                                pal.ok, num, notes.size(), removed.c_str(), pal.rst);
+                };
+
+                const std::size_t total_notes = manual_notes.size() + auto_notes.size();
+                if (arg.empty()) {
+                    if (total_notes == 0) {
+                        std::printf("%s  [Brak zapisanych notatek — użyj /remember <tekst> lub podaj fakt w rozmowie]%s\n",
+                                    pal.think, pal.rst);
+                    } else {
+                        std::printf("%s  Zapisane notatki (%zu: %zu [manual], %zu [auto]):%s\n",
+                                    pal.hdr, total_notes, manual_notes.size(), auto_notes.size(), pal.rst);
+                        std::size_t num = 1;
+                        for (const auto &n : manual_notes) {
+                            std::printf("    %s%zu.%s %s[manual]%s %s\n", pal.user, num++, pal.rst, pal.ok, pal.rst, n.c_str());
+                        }
+                        for (const auto &n : auto_notes) {
+                            std::printf("    %s%zu.%s %s[auto]%s   %s\n", pal.user, num++, pal.rst, pal.warn, pal.rst, n.c_str());
+                        }
+                        std::printf("%s  (Użyj /notes rm <nr>, /notes clear [auto|manual])%s\n", pal.think, pal.rst);
+                    }
                     continue;
                 }
-                std::printf("%s  [Użycie: /notes | /notes rm <nr> | /notes clear]%s\n", pal.think, pal.rst);
+                if (arg == "clear" || arg == "clear auto" || arg == "clear manual") {
+                    const bool clr_manual = (arg == "clear" || arg == "clear manual");
+                    const bool clr_auto   = (arg == "clear" || arg == "clear auto");
+                    std::string rerr;
+                    bool ok = true;
+                    if (clr_manual) {
+                        ok = rewrite_session_notes_delta(manual_path, {}, encode_note_fn, embed_note_tokens,
+                                                         rt.ple_cfg.eos_token_id, 1024, &rerr) && ok;
+                        reload_or_drop(manual_path, true);
+                    }
+                    if (clr_auto) {
+                        ok = rewrite_session_notes_delta(auto_path, {}, encode_note_fn, embed_note_tokens,
+                                                         rt.ple_cfg.eos_token_id, 1024, &rerr) && ok;
+                        reload_or_drop(auto_path, true);
+                    }
+                    if (!ok) {
+                        std::printf("%s  [Błąd /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                    } else {
+                        std::printf("%s  ✓ Wyczyszczono notatki (%s).%s\n", pal.ok,
+                                    (arg == "clear") ? "manual + auto" : arg.c_str(), pal.rst);
+                    }
+                    continue;
+                }
+                if (arg.rfind("rm ", 0) == 0) {
+                    const int num = std::atoi(arg.substr(3).c_str());
+                    if (num < 1 || static_cast<std::size_t>(num) > total_notes) {
+                        std::printf("%s  [Nieprawidłowy numer notatki: %d (dostępne 1..%zu)]%s\n",
+                                    pal.err, num, total_notes, pal.rst);
+                        continue;
+                    }
+                    const std::size_t idx0 = static_cast<std::size_t>(num - 1);
+                    const bool is_auto = (idx0 >= manual_notes.size());
+                    std::string removed;
+                    std::string rerr;
+                    if (!is_auto) {
+                        removed = manual_notes[idx0];
+                        manual_notes.erase(manual_notes.begin() + static_cast<std::ptrdiff_t>(idx0));
+                        if (!rewrite_session_notes_delta(manual_path, manual_notes, encode_note_fn, embed_note_tokens,
+                                                         rt.ple_cfg.eos_token_id, 1024, &rerr)) {
+                            std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                            continue;
+                        }
+                        reload_or_drop(manual_path, manual_notes.empty());
+                    } else {
+                        const std::size_t aidx = idx0 - manual_notes.size();
+                        removed = auto_notes[aidx];
+                        auto_notes.erase(auto_notes.begin() + static_cast<std::ptrdiff_t>(aidx));
+                        if (!rewrite_session_notes_delta(auto_path, auto_notes, encode_note_fn, embed_note_tokens,
+                                                         rt.ple_cfg.eos_token_id, 1024, &rerr)) {
+                            std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                            continue;
+                        }
+                        reload_or_drop(auto_path, auto_notes.empty());
+                    }
+                    std::printf("%s  ✓ Usunięto notatkę #%d [%s] (pozostało %zu): %s%s\n",
+                                pal.ok, num, is_auto ? "auto" : "manual",
+                                manual_notes.size() + auto_notes.size(), removed.c_str(), pal.rst);
+                    continue;
+                }
+                std::printf("%s  [Użycie: /notes | /notes rm <nr> | /notes clear [auto|manual]]%s\n", pal.think, pal.rst);
                 continue;
             }
             if (line == "/reset") {
@@ -2131,7 +2207,6 @@ int main(int argc, char **argv) {
                 line = "Plik (" + fpath + "):\n```\n" + content + "\n```\n\n" + q;
             }
 
-            std::string user_payload = line;
             last_ue_inj = UserEngramInjectResult{};
             if (ue_lib.mode != UserEngramLibMode::OFF && !ue_lib.empty()) {
                 std::vector<std::string> prev_qs;
@@ -2144,24 +2219,42 @@ int main(int argc, char **argv) {
                 if (routed.doc_idx >= 0) {
                     sync_active_user_engram(routed.doc_idx);
                     last_ue_inj = routed.inj;
-                    if (last_ue_inj.num_chunks > 0) {
-                        user_payload = last_ue_inj.formatted_block + "\n\n" + line;
-                    }
                 }
             }
 
-            std::string turn;
+            std::string pre_user;
             if (first_turn) {
-                if (!sys_primed && !system_prompt.empty()) turn += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+                if (!sys_primed && !system_prompt.empty()) pre_user += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
                 first_turn = false;
             } else {
-                turn += "<|im_end|>\n";
+                pre_user += "<|im_end|>\n";
             }
-            turn += "<|im_start|>user\n" + user_payload + "<|im_end|>\n<|im_start|>assistant\n";
-            turn += no_think ? "<think></think>" : "<think>";
+            pre_user += "<|im_start|>user\n";
+            if (last_ue_inj.num_chunks > 0) pre_user += last_ue_inj.formatted_block + "\n\n";
+            const std::string post_user = std::string("<|im_end|>\n<|im_start|>assistant\n") +
+                                          (no_think ? "<think></think>" : "<think>");
+
+            PrefillSurpriseSlice surprise_slice{};
+            const bool want_surprise = (!surprise_gate.cap_reached() &&
+                                        passes_declarative_prefilter(line, surprise_gate.cfg));
+            std::vector<int32_t> turn_toks;
+            if (want_surprise) {
+                auto t_pre  = gguf.encode(pre_user);
+                auto t_usr  = gguf.encode(line);
+                auto t_post = gguf.encode(post_user);
+                surprise_slice.rel_start = static_cast<int>(t_pre.size());
+                surprise_slice.rel_end   = static_cast<int>(t_pre.size() + t_usr.size());
+                turn_toks.reserve(t_pre.size() + t_usr.size() + t_post.size());
+                turn_toks.insert(turn_toks.end(), t_pre.begin(), t_pre.end());
+                turn_toks.insert(turn_toks.end(), t_usr.begin(), t_usr.end());
+                turn_toks.insert(turn_toks.end(), t_post.begin(), t_post.end());
+            } else {
+                turn_toks = gguf.encode(pre_user + line + post_user);
+            }
             if (no_think) { std::printf("\n%s● Qwen4-57B%s\n", pal.asst, pal.rst); std::fflush(stdout); }
             else          { std::printf("\n"); std::fflush(stdout); }
-            run_turn(gguf.encode(turn), pos, true);
+            run_turn(turn_toks, pos, true, want_surprise ? &surprise_slice : nullptr);
+            if (want_surprise) try_auto_learn_fact(line, surprise_slice);
             transcript.push_back({line, last_answer_text});
         }
         save_hot_expert_profile(rt, hot_profile_path);
@@ -2171,7 +2264,6 @@ int main(int argc, char **argv) {
         bool sys_primed = false;
         load_or_build_sysprompt_cache(pos, sys_primed, false);
 
-        std::string user_payload = prompt;
         last_ue_inj = UserEngramInjectResult{};
         if (ue_lib.mode != UserEngramLibMode::OFF && !ue_lib.empty()) {
             const auto routed = ue_lib.route_query(prompt, {}, decode_tok_fn,
@@ -2179,19 +2271,36 @@ int main(int argc, char **argv) {
             if (routed.doc_idx >= 0) {
                 sync_active_user_engram(routed.doc_idx);
                 last_ue_inj = routed.inj;
-                if (last_ue_inj.num_chunks > 0) {
-                    user_payload = last_ue_inj.formatted_block + "\n\n" + prompt;
-                }
             }
         }
-        std::string full;
-        if (!sys_primed && !system_prompt.empty()) full += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
-        full += "<|im_start|>user\n" + user_payload + "<|im_end|>\n<|im_start|>assistant\n";
-        full += no_think ? "<think></think>" : "<think>";
-        auto toks = gguf.encode(full);
+        std::string pre_user;
+        if (!sys_primed && !system_prompt.empty()) pre_user += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
+        pre_user += "<|im_start|>user\n";
+        if (last_ue_inj.num_chunks > 0) pre_user += last_ue_inj.formatted_block + "\n\n";
+        const std::string post_user = std::string("<|im_end|>\n<|im_start|>assistant\n") +
+                                      (no_think ? "<think></think>" : "<think>");
+
+        PrefillSurpriseSlice surprise_slice{};
+        const bool want_surprise = (!user_engram_dir.empty() && !surprise_gate.cap_reached() &&
+                                    passes_declarative_prefilter(prompt, surprise_gate.cfg));
+        std::vector<int32_t> toks;
+        if (want_surprise) {
+            auto t_pre  = gguf.encode(pre_user);
+            auto t_usr  = gguf.encode(prompt);
+            auto t_post = gguf.encode(post_user);
+            surprise_slice.rel_start = static_cast<int>(t_pre.size());
+            surprise_slice.rel_end   = static_cast<int>(t_pre.size() + t_usr.size());
+            toks.reserve(t_pre.size() + t_usr.size() + t_post.size());
+            toks.insert(toks.end(), t_pre.begin(), t_pre.end());
+            toks.insert(toks.end(), t_usr.begin(), t_usr.end());
+            toks.insert(toks.end(), t_post.begin(), t_post.end());
+        } else {
+            toks = gguf.encode(pre_user + prompt + post_user);
+        }
         std::printf("\n[GENERATION] Prompt tokens: %zu (+%d cached sys) | Generating up to %d tokens...\n--- OUTPUT START ---\n",
                     toks.size(), pos, max_gen);
-        run_turn(toks, pos, true);
+        run_turn(toks, pos, true, want_surprise ? &surprise_slice : nullptr);
+        if (want_surprise) try_auto_learn_fact(prompt, surprise_slice);
         std::printf("--- OUTPUT END ---\n");
     }
     if (rt.probe_teal && rt.teal_rows > 0) {
