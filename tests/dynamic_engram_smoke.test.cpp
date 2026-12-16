@@ -2,6 +2,7 @@
 #include "qwen4_suffix_spec.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
+#include "user_engram_doc_extract.hpp"
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
@@ -501,7 +502,56 @@ int main() {
         assert(rewrite_session_notes_delta(notes_delta, {}, enc_fn, emb_fn, 1, 128, &rerr));
         assert(!std::filesystem::exists(notes_delta));
         assert(lib_restarted.remove_by_path(notes_delta));
-        std::printf("[13/13] Zero-Friction KB Ops OK (parse/sanitize, inbox scan+archive, /notes list+rm+clear)\n");
+        std::printf("[13/14] Zero-Friction KB Ops OK (parse/sanitize, inbox scan+archive, /notes list+rm+clear)\n");
+    }
+
+    // 14. Multi-format offline extractors (.csv, .docx, .odt, .epub + inbox extensions)
+    {
+        assert(is_supported_inbox_ext("a.docx"));
+        assert(is_supported_inbox_ext("b.odt"));
+        assert(is_supported_inbox_ext("c.epub"));
+        assert(is_supported_inbox_ext("d.csv"));
+
+        // CSV with semicolon delimiter + quoted cell
+        const std::string csv_path = lib_dir + "/spec.csv";
+        {
+            std::ofstream fc(csv_path);
+            fc << "Model;Olej;Uwagi\n"
+               << "ST 3256 P;SAE 5W-30;\"Zimowy, pelny syntetyk\"\n";
+        }
+        std::string csv_out, dex_err;
+        assert(extract_document_text(csv_path, csv_out, true, &dex_err));
+        assert(csv_out.find("ST 3256 P | SAE 5W-30 | Zimowy, pelny syntetyk") != std::string::npos);
+
+        // XML-to-text unit check (table cells + numeric Polish UTF-8 entity &#x142; -> 'ł' + <style> skip)
+        const std::string xml_sample =
+            "<style>body{color:red}</style><w:tbl><w:tr><w:tc><w:p>Olej &amp; filtr</w:p></w:tc>"
+            "<w:tc><w:p>SAE 5W-30 (g&#x142;owny)</w:p></w:tc></w:tr></w:tbl>";
+        const std::string xml_txt = strip_xml_tags_to_text(xml_sample, true);
+        assert(xml_txt.find("color:red") == std::string::npos);
+        assert(xml_txt.find("Olej & filtr | SAE 5W-30 (g\xC5\x82owny)") != std::string::npos);
+
+        // End-to-end ZIP extraction for real .docx, .odt, .epub via unzip
+        const std::string docx_path = lib_dir + "/test_doc.docx";
+        const std::string odt_path  = lib_dir + "/test_doc.odt";
+        const std::string epub_path = lib_dir + "/test_book.epub";
+        const std::string mk_zips =
+            "python3 -c \"import zipfile; "
+            "z=zipfile.ZipFile('" + docx_path + "','w'); z.writestr('word/document.xml','<w:document><w:body><w:p>Swieca F7RTC</w:p></w:body></w:document>'); z.close(); "
+            "z=zipfile.ZipFile('" + odt_path  + "','w'); z.writestr('content.xml','<office:text><text:p>Moment 20 Nm</text:p></office:text>'); z.close(); "
+            "z=zipfile.ZipFile('" + epub_path + "','w'); z.writestr('OEBPS/ch1.xhtml','<html><head><style>p{}</style></head><body><h1>Rozdzial 1</h1><p>Luz zaworowy 0.15 mm</p></body></html>'); z.close()\"";
+        assert(std::system(mk_zips.c_str()) == 0);
+
+        std::string docx_out, odt_out, epub_out;
+        assert(extract_document_text(docx_path, docx_out, true, &dex_err));
+        assert(docx_out.find("Swieca F7RTC") != std::string::npos);
+        assert(extract_document_text(odt_path, odt_out, true, &dex_err));
+        assert(odt_out.find("Moment 20 Nm") != std::string::npos);
+        assert(extract_document_text(epub_path, epub_out, true, &dex_err));
+        assert(epub_out.find("Luz zaworowy 0.15 mm") != std::string::npos);
+        assert(epub_out.find("p{}") == std::string::npos);
+
+        std::printf("[14/14] Offline multi-format extractors OK (.csv, .docx, .odt, .epub + XML/UTF-8 entities)\n");
     }
 
     std::filesystem::remove(delta_path, ec);

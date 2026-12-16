@@ -5,6 +5,7 @@
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
+#include "user_engram_doc_extract.hpp"
 #include "user_engram_ingest_v2.hpp"
 #include "user_engram_kb_ops.hpp"
 #include "user_engram_library.hpp"
@@ -213,39 +214,7 @@ static int32_t sample_token(
 
 static bool load_document_text_file(const std::string &path, std::string &out,
                                     bool pdf_layout = true, std::string *err_out = nullptr) {
-    out.clear();
-    const bool is_pdf = (path.size() >= 4 &&
-                         (path.substr(path.size() - 4) == ".pdf" || path.substr(path.size() - 4) == ".PDF"));
-    if (is_pdf) {
-        std::string cmd = pdf_layout ? ("pdftotext -layout '" + path + "' - 2>/dev/null")
-                                     : ("pdftotext '" + path + "' - 2>/dev/null");
-        FILE *fp = ::popen(cmd.c_str(), "r");
-        if (!fp) {
-            if (err_out) *err_out = "Cannot invoke pdftotext for PDF: " + path;
-            return false;
-        }
-        std::string raw;
-        char buf[8192];
-        while (std::size_t n = std::fread(buf, 1, sizeof(buf), fp)) {
-            raw.append(buf, n);
-        }
-        const int rc = ::pclose(fp);
-        if (rc != 0 || raw.empty()) {
-            if (err_out) *err_out = "pdftotext failed (install poppler-utils) or PDF has no text layer: " + path;
-            return false;
-        }
-        out = pdf_layout ? structure_aware_preprocess_document(raw, true) : std::move(raw);
-        return !out.empty();
-    }
-    std::ifstream pf(path, std::ios::binary);
-    if (!pf) {
-        if (err_out) *err_out = "Cannot open ingest file: " + path;
-        return false;
-    }
-    std::string raw((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
-    const bool has_ff = (raw.find('\f') != std::string::npos);
-    out = structure_aware_preprocess_document(raw, has_ff);
-    return !out.empty();
+    return extract_document_text(path, out, pdf_layout, err_out);
 }
 
 int main(int argc, char **argv) {
@@ -1651,7 +1620,7 @@ int main(int argc, char **argv) {
                 "%s│%s  %s/load-state <nazwa>%s    wznów sesję z NVMe bez powtarzania prefillu\n"
                 "%s│%s  %s/states%s                lista zapisanych sesji (~/.cache/n100-sessions/)\n"
                 "%s│%s  %s/engrams%s / %s/engram <x>%s lista i przełączanie .engram_delta (nazwa|auto|off|rescan)\n"
-                "%s│%s  %s/ingest <plik> [nazwa]%s skompiluj PDF/TXT/MD do .engram_delta i dodaj od razu\n"
+                "%s│%s  %s/ingest <plik> [nazwa]%s skompiluj PDF/DOCX/ODT/EPUB/CSV/TXT/MD do .engram_delta\n"
                 "%s│%s  %s/remember <tekst>%s      zapisz nowe ustalenie/regułę na stałe do .engram_delta (NVMe)\n"
                 "%s│%s  %s/notes [rm <N>|clear]%s  przeglądaj lub usuń zapisane notatki z /remember\n"
                 "%s│%s  %s/status%s / %s/stats%s       stan sprzętu i kontekstu / szczegółowe czasy warstw\n"

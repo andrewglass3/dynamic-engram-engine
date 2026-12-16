@@ -114,7 +114,8 @@ inline bool parse_ingest_command_args(const std::string &args, std::string &out_
 inline bool is_supported_inbox_ext(const std::filesystem::path &p) {
     std::string ext = p.extension().string();
     for (char &c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return (ext == ".pdf" || ext == ".txt" || ext == ".md");
+    return (ext == ".pdf" || ext == ".txt" || ext == ".md" ||
+            ext == ".docx" || ext == ".odt" || ext == ".epub" || ext == ".csv");
 }
 
 // Returns sorted paths of .pdf/.txt/.md files directly inside `<engram_dir>/inbox/`
