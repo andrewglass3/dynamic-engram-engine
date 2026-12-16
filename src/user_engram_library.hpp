@@ -323,30 +323,32 @@ public:
         }
     }
 
-    // 2-Phase Semantic Fallback (Exp #8): routes a query using its 160-byte L12..L31 MoE router fingerprint
+    // 2-Phase Semantic Fallback (Exp #8 + Exp #11D): routes a query using its 160-byte L12..L31 MoE router fingerprint
     // when fast keyword/IDF found 0 matches (e.g., cross-lingual EN->PL or zero-keyword paraphrases).
+    // Returns up to `max_chunks` (default Top-2) non-overlapping chunks in descending score order ([#1, #2]).
     UserEngramRouteResult route_semantic_moe(
         const MoeFpSig &query_sig,
         const std::function<std::string(int32_t)> &decode_fn,
         float min_score = 0.28f,
-        float *matched_score_out = nullptr) const {
+        float *matched_score_out = nullptr,
+        int max_chunks = 2) const {
         UserEngramRouteResult out;
         if (matched_score_out) *matched_score_out = 0.0f;
-        if (mode == UserEngramLibMode::OFF || entries_.empty()) return out;
+        if (mode == UserEngramLibMode::OFF || entries_.empty() || max_chunks <= 0) return out;
 
-        int best_doc = -1;
-        int best_rec = -1;
-        float best_sc = 0.0f;
+        struct MoeCand {
+            float score = 0.0f;
+            int doc_idx = -1;
+            int rec_idx = -1;
+        };
+        std::vector<MoeCand> cands;
 
         auto eval_doc = [&](std::size_t idx) {
             const auto &e = entries_[idx];
             if (e.moe_fp.empty() || !e.ctx_index.ready()) return;
-            int ridx = -1;
-            float rsc = 0.0f;
-            if (e.moe_fp.best_match(query_sig, ridx, rsc) && rsc > best_sc) {
-                best_sc = rsc;
-                best_doc = static_cast<int>(idx);
-                best_rec = ridx;
+            for (std::size_t r = 0; r < e.moe_fp.records.size(); ++r) {
+                const float s = moe_fp_overlap_score(query_sig.data(), e.moe_fp.records[r].top_ids);
+                if (s > 0.0f) cands.push_back(MoeCand{s, static_cast<int>(idx), static_cast<int>(r)});
             }
         };
 
@@ -358,12 +360,48 @@ public:
             for (std::size_t i = 0; i < entries_.size(); ++i) eval_doc(i);
         }
 
-        if (best_doc < 0 || best_rec < 0 || best_sc < min_score) return out;
-        if (matched_score_out) *matched_score_out = best_sc;
-        const auto &doc = entries_[static_cast<std::size_t>(best_doc)];
-        const auto &rec = doc.moe_fp.records[static_cast<std::size_t>(best_rec)];
-        out.doc_idx = best_doc;
-        out.inj = doc.ctx_index.extract_range(rec.start_tok, rec.end_tok, decode_fn, doc.name, static_cast<double>(best_sc));
+        if (cands.empty()) return out;
+        std::sort(cands.begin(), cands.end(), [](const MoeCand &a, const MoeCand &b) {
+            return a.score > b.score;
+        });
+
+        if (cands[0].score < min_score) return out;
+        if (matched_score_out) *matched_score_out = cands[0].score;
+        out.doc_idx = cands[0].doc_idx;
+
+        const float sec_thresh = std::max(0.15f, min_score * 0.72f);
+        std::vector<MoeCand> picked;
+        for (const auto &c : cands) {
+            if (static_cast<int>(picked.size()) >= max_chunks) break;
+            if (!picked.empty() && c.score < sec_thresh) break;
+            const auto &rec = entries_[static_cast<std::size_t>(c.doc_idx)].moe_fp.records[static_cast<std::size_t>(c.rec_idx)];
+            bool overlaps = false;
+            for (const auto &p : picked) {
+                if (p.doc_idx != c.doc_idx) continue;
+                const auto &prec = entries_[static_cast<std::size_t>(p.doc_idx)].moe_fp.records[static_cast<std::size_t>(p.rec_idx)];
+                if (rec.start_tok < prec.end_tok && prec.start_tok < rec.end_tok) {
+                    overlaps = true;
+                    break;
+                }
+            }
+            if (!overlaps) picked.push_back(c);
+        }
+
+        out.inj.top_score = static_cast<double>(cands[0].score);
+        out.inj.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        for (const auto &p : picked) {
+            const auto &doc = entries_[static_cast<std::size_t>(p.doc_idx)];
+            const auto &rec = doc.moe_fp.records[static_cast<std::size_t>(p.rec_idx)];
+            const auto one = doc.ctx_index.extract_range(rec.start_tok, rec.end_tok, decode_fn, doc.name, static_cast<double>(p.score));
+            out.inj.total_tokens += one.total_tokens;
+            if (out.inj.window_tokens == 0) out.inj.window_tokens = one.window_tokens;
+            for (const auto &ch : one.chunks) {
+                out.inj.chunks.push_back(ch);
+                out.inj.formatted_block += "\n---\n[DOKUMENT: " + ch.doc_name + "]\n" + ch.text + "\n";
+            }
+        }
+        out.inj.formatted_block += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        out.inj.num_chunks = static_cast<int>(out.inj.chunks.size());
         return out;
     }
 

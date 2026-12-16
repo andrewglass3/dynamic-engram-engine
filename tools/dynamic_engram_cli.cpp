@@ -556,11 +556,11 @@ int main(int argc, char **argv) {
                 std::error_code ec_rm;
                 std::filesystem::remove(qsa_path, ec_rm);
                 const double tq0 = Qwen4MoeRuntime::now_ms();
-                // Prime chat prefix (system + <|im_start|>user\n) once so precompiled QSA KV avoids pos=0 attention-sink distortion
-                // and matches live lazy-cached QSA KV + MoE router fingerprints identically.
+                // Prime chat prefix (system + <|im_start|>user\n + single USER-ENGRAM header) once so precompiled QSA KV
+                // avoids pos=0 attention-sink distortion and matches Exp #11D clean boundaries identically.
                 std::string chat_pre;
                 if (!system_prompt.empty()) chat_pre += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
-                chat_pre += "<|im_start|>user\n";
+                chat_pre += "<|im_start|>user\n[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
                 const auto pre_toks = gguf.encode(chat_pre);
                 const int pre_len = static_cast<int>(pre_toks.size());
                 rt.reset_state();
@@ -578,7 +578,7 @@ int main(int argc, char **argv) {
                     const int len = std::min(win, n_tot - off);
                     std::string body = "[Źródło: " + doc_stem + "]\n";
                     for (int j = 0; j < len; ++j) body += gguf.decode_token(doc_toks[static_cast<std::size_t>(off + j)]);
-                    const std::string wrapped = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + body + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+                    const std::string wrapped = "\n---\n[DOKUMENT: " + doc_stem + "]\n" + body + "\n";
                     const auto ctoks = gguf.encode(wrapped);
                     if (ctoks.empty() || pre_len + static_cast<int>(ctoks.size()) > Qwen4MoeRuntime::QSA_TOP_K) continue;
                     std::memcpy(rt.dn_state.data(), rt.dn_state_snap[0].data(), rt.dn_state.byte_size());
@@ -1686,7 +1686,8 @@ int main(int argc, char **argv) {
 
         for (const auto &c : last_ue_inj.chunks) {
             ChunkPrep cp;
-            const std::string wrapped = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + c.text + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+            // Exp #11D clean boundaries: single outer USER-ENGRAM header + crisp per-chunk `---/[DOKUMENT:]` boundary
+            const std::string wrapped = "\n---\n[DOKUMENT: " + c.doc_name + "]\n" + c.text + "\n";
             cp.doc_path  = resolve_doc_delta_path(c.doc_name);
             cp.qpath     = qsa_kv_companion_path(cp.doc_path);
             cp.key       = qsa_kv_hash_key(wrapped);
@@ -1705,21 +1706,24 @@ int main(int argc, char **argv) {
         const int n_all = static_cast<int>(preps.size());
         last_qsa_splice_total = n_all;
 
-        // Fast Path: ALL chunks hit in `<name>.qsa_kv` and fit inside exact QSA full-attention window (<= 2048)
+        // Fast Path: ALL chunks hit in `<name>.qsa_kv` and fit inside exact QSA full-attention window (<= 2048).
+        // Exp #11D: stitch in REVERSED order ([#2][#1][Q]) so the top-ranked chunk (#1) sits closest to Q (eliminates recency bias).
         if (n_hits == n_all && pos_ref + total_chunk_toks + 128 <= Qwen4MoeRuntime::QSA_TOP_K) {
             const double ts0 = Qwen4MoeRuntime::now_ms();
-            for (const auto &cp : preps) {
+            for (int idx = n_all - 1; idx >= 0; --idx) {
+                const auto &cp = preps[static_cast<std::size_t>(idx)];
                 qsa_kv_splice_with_rope(rt, cp.blk, pos_ref);
                 pos_ref += cp.blk.n_toks;
             }
             last_qsa_splice_ms   = Qwen4MoeRuntime::now_ms() - ts0;
             last_qsa_splice_hits = n_all;
-            // Zero-Prefill for DOC chunks: prefill ONLY the user's question!
+            // Zero-Prefill for DOC chunks: prefill ONLY the closing tag + user's question!
             encode_plain(pre_before_ue);
             return;
         }
 
-        // Lazy Cache Path: normal prefill of chunks + question, then extract & append missing chunks to `.qsa_kv` + `.moe_fp`
+        // Lazy Cache Path: normal prefill of chunks (reversed [#2][#1][Q] + single outer USER-ENGRAM header) + question,
+        // then extract & append missing chunks to `.qsa_kv` + `.moe_fp`
         struct PendingSave {
             std::string doc_path;
             std::string qpath;
@@ -1731,9 +1735,10 @@ int main(int argc, char **argv) {
         };
         auto pending = std::make_shared<std::vector<PendingSave>>();
 
-        auto t_pre = gguf.encode(pre_before_ue);
+        auto t_pre  = gguf.encode(pre_before_ue + "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n");
         out_toks.insert(out_toks.end(), t_pre.begin(), t_pre.end());
-        for (const auto &cp : preps) {
+        for (int idx = n_all - 1; idx >= 0; --idx) {
+            const auto &cp = preps[static_cast<std::size_t>(idx)];
             const int abs_start = pos_ref + static_cast<int>(out_toks.size());
             const int len = static_cast<int>(cp.toks.size());
             out_toks.insert(out_toks.end(), cp.toks.begin(), cp.toks.end());
@@ -1741,7 +1746,7 @@ int main(int argc, char **argv) {
                 pending->push_back(PendingSave{cp.doc_path, cp.qpath, cp.key, abs_start, len, cp.start_tok, cp.end_tok});
             }
         }
-        auto t_nl   = gguf.encode("\n");
+        auto t_nl   = gguf.encode("\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n");
         auto t_usr  = gguf.encode(user_text);
         auto t_post = gguf.encode(post_user);
         out_toks.insert(out_toks.end(), t_nl.begin(), t_nl.end());

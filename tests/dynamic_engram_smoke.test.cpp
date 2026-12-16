@@ -740,7 +740,29 @@ int main() {
 
         const auto r_sem_bad = lib_restarted.route_semantic_moe(sig_q_bad, dec, 0.34f, &matched_sc);
         assert(r_sem_bad.doc_idx < 0 && r_sem_bad.inj.num_chunks == 0);
-        std::printf("[18/18] v0.8 MoE Router Fingerprinting (.moe_fp 160B save/load + semantic fallback) OK\n");
+        std::printf("[18/19] v0.8 MoE Router Fingerprinting (.moe_fp 160B save/load + semantic fallback) OK\n");
+
+        // 19. v0.9 Multi-Chunk Stitching (Top-2 non-overlapping semantic MoE routing + clean boundaries)
+        std::array<std::array<uint32_t, 256>, 40> hits_mech2{};
+        for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) {
+            for (int e = 10; e < 14; ++e) hits_mech2[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 18;
+            for (int e = 50; e < 54; ++e) hits_mech2[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 10;
+        }
+        const MoeFpSig sig_mech2 = moe_fp_build_signature(hits_mech2, 32);
+        // Append overlapping duplicate (10..110) and distinct second chunk (120..240)
+        assert(moe_fp_append_record(moe_fp_companion_path(stiga_p), 10, 110, sig_mech));
+        assert(moe_fp_append_record(moe_fp_companion_path(stiga_p), 120, 240, sig_mech2));
+        lib_restarted.reload_moe_fp_for_path(stiga_p);
+
+        const auto r_top2 = lib_restarted.route_semantic_moe(sig_q_ok, dec, 0.34f, &matched_sc);
+        assert(r_top2.doc_idx >= 0 && r_top2.inj.num_chunks == 2 && r_top2.inj.chunks.size() == 2);
+        assert(r_top2.inj.chunks[0].start_tok == 0 && r_top2.inj.chunks[1].start_tok == 120);
+        assert(r_top2.inj.top_score >= 0.70);
+        assert(r_top2.inj.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]") == 0);
+        assert(r_top2.inj.formatted_block.find("\n---\n[DOKUMENT: stiga_3256p]\n") != std::string::npos);
+        // Ensure outer USER-ENGRAM header appears only once (no per-chunk repetition)
+        assert(r_top2.inj.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]", 5) == std::string::npos);
+        std::printf("[19/19] v0.9 Multi-Chunk Stitching (Top-2 non-overlapping MoE routing + clean boundaries) OK\n");
     }
 
     std::filesystem::remove(delta_path, ec);
