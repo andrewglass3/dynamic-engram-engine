@@ -421,8 +421,34 @@ int main() {
                                                     0.30f, 0.55f, 0.45f, 0.25f, 4, &pc2, &ph2);
         // e=5 cold (0.30 >= 0.20 -> kept!), e=6 cold (0.13 < 0.20 -> pruned!), e=7 hot (kept!) => k_lo=7!
         assert(k_lo == 7 && pc2 == 1 && ph2 == 0);
-        std::printf("[11/11] Hybrid #2 Engram-Gated Pruning OK: high-alpha k=%d/8 (c-%d/h-%d, Hot32 kept) | low-alpha k=%d/8 (c-%d/h-%d)\n",
+        std::printf("[11/12] Hybrid #2 Engram-Gated Pruning OK: high-alpha k=%d/8 (c-%d/h-%d, Hot32 kept) | low-alpha k=%d/8 (c-%d/h-%d)\n",
                     k_hi, pc, ph, k_lo, pc2, ph2);
+    }
+
+    // 12. Regression: Plain 1-3 digit numbers in riddles/C++ must NOT trigger false-positive UE-ctx injection,
+    //     and changing topic to C++ after a ST 3256 P query must NOT inherit ST 3256 P via prev_qs!
+    {
+        auto r_riddle = lib_restarted.route_query(
+            "Trzej przyjaciele placa za pokoj w hotelu 30 zl po 10 zl kazdy. Pokoj kosztowal 25 zl, boy zatrzymuje 2 zl, 27 plus 2 daje 29 zl.",
+            {}, dec, 3, 280, 1024, 4.5, 280);
+        assert(r_riddle.inj.num_chunks == 0);
+
+        auto r_cpp = lib_restarted.route_query(
+            "Write a C++20 function merge_intervals merging [1,3] and [3,5] -> [1,5] with O(n log n) complexity.",
+            {"Jaki jest moment dokrecania swiecy i luz zaworowy w ST 3256 P?"},
+            dec, 3, 280, 1024, 4.5, 280);
+        assert(r_cpp.inj.num_chunks == 0);
+
+        auto r_code_cmd = lib_restarted.route_query("ok write a code", {}, dec, 3, 280, 1024, 4.5, 280);
+        assert(r_code_cmd.inj.num_chunks == 0);
+
+        auto r_single_oil = lib_restarted.route_query("oil", {}, dec, 3, 280, 1024, 4.5, 280);
+        assert(r_single_oil.inj.num_chunks == 0);
+
+        auto r_single_start = lib_restarted.route_query("start", {}, dec, 3, 280, 1024, 4.5, 280);
+        assert(r_single_start.inj.num_chunks == 0);
+
+        std::printf("[12/12] Plain-number, topic-switch & single-word AUTO guards OK (riddle=0, cpp=0, write-code=0, oil=0, start=0)\n");
     }
 
     std::filesystem::remove(delta_path, ec);

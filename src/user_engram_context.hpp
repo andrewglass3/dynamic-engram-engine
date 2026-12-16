@@ -154,32 +154,34 @@ public:
             std::string stem;
             double weight;
             bool is_code;
+            bool from_current;
         };
 
         std::unordered_map<std::string, QTerm> term_map;
-        auto add_query_text = [&](const std::string &txt, double base_mult) {
+        auto add_query_text = [&](const std::string &txt, double base_mult, bool is_cur) {
             std::vector<std::string> words = extract_words(txt);
             for (const std::string &w : words) {
                 if (!is_indexable(w)) continue;
-                const bool code = has_digit(w) || (w.size() >= 3 && w.find('-') != std::string::npos);
+                const bool code = is_tech_code(w);
                 const double w_mult = base_mult * (code ? 2.6 : 1.0);
                 auto it = term_map.find(w);
                 if (it == term_map.end()) {
-                    term_map.emplace(w, QTerm{w, utf8_stem_prefix(w, 5), w_mult, code});
+                    term_map.emplace(w, QTerm{w, utf8_stem_prefix(w, 5), w_mult, code, is_cur});
                 } else {
                     it->second.weight = std::max(it->second.weight, w_mult);
+                    if (is_cur) it->second.from_current = true;
                 }
             }
         };
 
         int cur_query_terms = 0;
-        add_query_text(current_query, 1.0);
+        add_query_text(current_query, 1.0, true);
         cur_query_terms = static_cast<int>(term_map.size());
         // Include up to 2 most recent user turns with decayed weight for follow-up continuity ("a do modelu X?")
         const std::size_t hist_take = std::min<std::size_t>(recent_user_queries.size(), 2);
         for (std::size_t i = 0; i < hist_take; ++i) {
             const std::string &prev_q = recent_user_queries[recent_user_queries.size() - 1 - i];
-            add_query_text(prev_q, (i == 0) ? 0.50 : 0.30);
+            add_query_text(prev_q, (i == 0) ? 0.50 : 0.30, false);
         }
 
         if (term_map.empty()) return res;
@@ -190,7 +192,10 @@ public:
         const int n_bins = (n_toks + stride - 1) / stride;
         std::vector<double> bin_score(static_cast<std::size_t>(n_bins), 0.0);
         std::vector<int>    bin_unique_hits(static_cast<std::size_t>(n_bins), 0);
+        std::vector<int>    bin_cur_hits(static_cast<std::size_t>(n_bins), 0);
+        std::vector<int>    bin_cur_len3_hits(static_cast<std::size_t>(n_bins), 0);
         std::vector<int>    bin_code_hits(static_cast<std::size_t>(n_bins), 0);
+        std::vector<int>    bin_cur_code_hits(static_cast<std::size_t>(n_bins), 0);
         std::vector<uint8_t> bin_has_specific(static_cast<std::size_t>(n_bins), 0);
         std::vector<int>    seen_bin(static_cast<std::size_t>(n_bins), -1);
 
@@ -227,6 +232,11 @@ public:
                         const double decay = (db == 0) ? 1.0 : 0.70;
                         bin_score[static_cast<std::size_t>(nb)] += contrib * decay;
                         bin_unique_hits[static_cast<std::size_t>(nb)] += 1;
+                        if (qt.from_current) {
+                            bin_cur_hits[static_cast<std::size_t>(nb)] += 1;
+                            if (qt.word.size() >= 3) bin_cur_len3_hits[static_cast<std::size_t>(nb)] += 1;
+                            if (qt.is_code) bin_cur_code_hits[static_cast<std::size_t>(nb)] += 1;
+                        }
                         if (qt.is_code) bin_code_hits[static_cast<std::size_t>(nb)] += 1;
                         if (is_specific) bin_has_specific[static_cast<std::size_t>(nb)] = 1;
                     }
@@ -342,9 +352,16 @@ public:
         for (int b = 0; b < n_bins; ++b) {
             const double sc = bin_score[static_cast<std::size_t>(b)];
             const bool specific = (bin_has_specific[static_cast<std::size_t>(b)] != 0);
-            const bool enough_terms = (bin_code_hits[static_cast<std::size_t>(b)] > 0) ||
-                                      (bin_unique_hits[static_cast<std::size_t>(b)] >= min_non_code_hits);
-            if (specific && enough_terms && sc >= min_score) {
+            const bool has_cur = (bin_cur_hits[static_cast<std::size_t>(b)] > 0);
+            // Require >= 2 unique >=3-char terms from the current query UNLESS a strict technical code
+            // (e.g. F7RTC, 5W-30, 3256, KOD-7741) matched in the current query or as a short follow-up.
+            const bool strict_code_ok =
+                (bin_cur_code_hits[static_cast<std::size_t>(b)] > 0) ||
+                (bin_code_hits[static_cast<std::size_t>(b)] > 0 && cur_query_terms <= 2);
+            const bool enough_terms = strict_code_ok ||
+                                      (bin_cur_len3_hits[static_cast<std::size_t>(b)] >= 2 &&
+                                       bin_unique_hits[static_cast<std::size_t>(b)] >= min_non_code_hits);
+            if (specific && has_cur && enough_terms && sc >= min_score) {
                 cands.push_back({b, sc});
             }
         }
@@ -447,6 +464,22 @@ private:
         return false;
     }
 
+    // Distinguish genuine technical codes (e.g. "5w-30", "f7rtc", "0.15", "3256", "st-3256")
+    // from plain 1-3 digit everyday numbers ("10", "25", "30", "29") used in riddles or prose.
+    static bool is_tech_code(const std::string &s) noexcept {
+        bool has_dig = false, has_alpha = false, has_sep = false;
+        for (unsigned char c : s) {
+            if (std::isdigit(c)) has_dig = true;
+            else if (std::isalpha(c) || c >= 0x80) has_alpha = true;
+            else if (c == '-' || c == '.' || c == '_') has_sep = true;
+        }
+        if (has_dig && has_alpha) return true;                    // e.g. 5w-30, f7rtc, lc170fs, c++20, 3256p
+        if (has_dig && has_sep && s.size() >= 3) return true;     // e.g. 0.15, 5-30
+        if (has_dig && !has_alpha && s.size() >= 4) return true;  // e.g. 3256, 2026 (model numbers / years)
+        if (has_alpha && s.size() >= 3 && s.find('-') != std::string::npos) return true;
+        return false;
+    }
+
     static std::string normalize_word(const std::string &raw) {
         std::string s = raw;
         // Trim leading/trailing punctuation (-, ., _)
@@ -483,11 +516,12 @@ private:
             "o", "od", "on", "ona", "one", "oni", "oraz", "po", "pod", "podaj", "poza", "przed", "przez", "przy",
             "się", "sie", "są", "sa", "ta", "tak", "tam", "te", "tego", "tej", "ten", "też", "to", "tu", "ty",
             "tylko", "u", "w", "we", "więc", "wiecej", "wszystkie", "z", "za", "ze", "że", "żeby", "napisz", "krótki",
-            "krotki", "opisz", "powiedz", "wyjaśnij", "wyjasnij", "proszę", "prosze",
-            // English stopwords
+            "krotki", "opisz", "powiedz", "wyjaśnij", "wyjasnij", "proszę", "prosze", "kod",
+            // English stopwords & generic command words
             "the", "and", "for", "with", "that", "this", "from", "what", "which", "where",
             "when", "how", "are", "was", "were", "have", "has", "can", "should", "about",
-            "into", "your", "manual", "model"
+            "into", "your", "manual", "model", "write", "code", "program", "script", "function",
+            "example", "please", "give", "show", "make", "help", "test", "start"
         };
         return STOP.count(w) > 0;
     }

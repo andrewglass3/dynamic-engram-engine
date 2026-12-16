@@ -712,8 +712,15 @@ int main(int argc, char **argv) {
         last_answer_text.clear();
         const double tp0 = Qwen4MoeRuntime::now_ms();
         const int n_in = std::min<int>(static_cast<int>(in_toks.size()), std::max(0, max_seq - 1 - pos));
-        const bool show_pref_prog = (n_in >= (chat_mode && use_ansi ? 128 : 256));
+        const bool show_pref_prog = (n_in >= (chat_mode && use_ansi ? 48 : 256));
+        const bool has_ue_ctx = (last_ue_inj.num_chunks > 0);
         if (use_batch_prefill && !native_mode) {
+            if (show_pref_prog && chat_mode && use_ansi && !json_chat) {
+                const std::string bar0 = n100_tui::make_bar(0.0, 16);
+                std::fprintf(stderr, "\r\033[38;2;96;165;250m  %s [%s]\033[0m \033[38;2;125;133;144m0/%d tok...\033[0m",
+                             has_ue_ctx ? "Czytam dokument + pytanie" : "Przetwarzam pytanie", bar0.c_str(), n_in);
+                std::fflush(stderr);
+            }
             auto prog = [](int done, int total, double elapsed_ms) {
                 if (total >= 256 && ((done % 64 == 0) || done >= total)) {
                     std::fprintf(stderr, "\r[PREFILL] %d/%d tok (%.1f tok/s, %.1f s)%s",
@@ -724,13 +731,13 @@ int main(int argc, char **argv) {
             };
             auto prog_tui = [](int done, int total, double elapsed_ms) {
                 if ((done % 64 == 0) || done >= total) {
-                    const double pct = 100.0 * static_cast<double>(done) / std::max(1, total);
-                    const double tps = 1000.0 * static_cast<double>(done) / std::max(elapsed_ms, 1.0);
-                    const std::string bar = n100_tui::make_bar(pct, 16);
                     if (done >= total) {
                         std::fprintf(stderr, "\r\033[K");
                     } else {
-                        std::fprintf(stderr, "\r\033[38;2;96;165;250m  Czytam kontekst [%s]\033[0m \033[38;2;125;133;144m%d/%d tok • %.1f tok/s\033[0m",
+                        const double pct = 100.0 * static_cast<double>(done) / std::max(1, total);
+                        const double tps = 1000.0 * static_cast<double>(done) / std::max(elapsed_ms, 1.0);
+                        const std::string bar = n100_tui::make_bar(pct, 16);
+                        std::fprintf(stderr, "\r\033[38;2;96;165;250m  Przetwarzam [%s]\033[0m \033[38;2;125;133;144m%d/%d tok • %.1f tok/s\033[0m",
                                      bar.c_str(), done, total, tps);
                     }
                     std::fflush(stderr);
@@ -837,12 +844,28 @@ int main(int argc, char **argv) {
         const int eff_think_budget = (last_ue_inj.num_chunks > 0 && ue_think_budget > 0)
                                          ? (think_budget > 0 ? std::min(think_budget, ue_think_budget) : ue_think_budget)
                                          : think_budget;
+        const std::vector<int32_t> forced_think_close_seq = [&]() {
+            std::vector<int32_t> seq;
+            if (think_end_id >= 0) {
+                auto bridge = gguf.encode("\n\nLet's write the complete solution now.\n");
+                seq.insert(seq.end(), bridge.begin(), bridge.end());
+                seq.push_back(think_end_id);
+                auto nl = gguf.encode("\n");
+                seq.insert(seq.end(), nl.begin(), nl.end());
+            }
+            return seq;
+        }();
+        bool forced_close_active = false;
+        std::size_t forced_close_idx = 0;
 
         if (!mtp_active && !dflash2_active) {
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
-                if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0 && next_tok != think_end_id) {
-                    next_tok = think_end_id;
+                if (!forced_close_active && eff_think_budget > 0 && in_think &&
+                    think_tok_cnt >= eff_think_budget && !forced_think_close_seq.empty() && next_tok != think_end_id) {
+                    forced_close_active = true;
+                    forced_close_idx = 1;
+                    next_tok = forced_think_close_seq[0];
                 }
                 emit_piece(next_tok);
                 ++gen;
@@ -858,7 +881,16 @@ int main(int argc, char **argv) {
                 tot_ue_hits += st.user_engram_hits; tot_ue_tries += st.user_engram_tries; sum_ue_io_ms += st.user_engram_io_ms;
                 sum_ep_alpha += st.sum_engram_alpha; tot_ep_alpha_cnt += st.engram_alpha_cnt;
                 tot_ep_cold += st.engram_pruned_cold; tot_ep_hot += st.engram_pruned_hot;
-                next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                if (forced_close_active) {
+                    if (forced_close_idx < forced_think_close_seq.size()) {
+                        next_tok = forced_think_close_seq[forced_close_idx++];
+                    } else {
+                        forced_close_active = false;
+                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    }
+                } else {
+                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                }
             }
         } else {
             // Wave 5.2/5.3: Adaptive Confidence-Gated Lossless MTP blk.40 (B=1 skip / B=2 / Chained K=2 B=3)!
@@ -931,14 +963,17 @@ int main(int argc, char **argv) {
 
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
-                if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0 && next_tok != think_end_id) {
-                    next_tok = think_end_id;
+                if (!forced_close_active && eff_think_budget > 0 && in_think &&
+                    think_tok_cnt >= eff_think_budget && !forced_think_close_seq.empty() && next_tok != think_end_id) {
+                    forced_close_active = true;
+                    forced_close_idx = 1;
+                    next_tok = forced_think_close_seq[0];
                 }
                 emit_piece(next_tok);
                 ++gen;
                 if (gen >= max_gen || pos >= max_seq - 1) break;
 
-                if (pos + 1 >= max_seq - 1 || gen + 1 >= max_gen) {
+                if (forced_close_active || pos + 1 >= max_seq - 1 || gen + 1 >= max_gen) {
                     if (mtp_active) push_catchup(pos - 1, rt.last_trunk_h.data(), next_tok);
                     auto st = rt.forward_token(next_tok, pos++, true);
                     if (dflash2_active) rt.dflash2_commit_batch_aux(1, pos - 1, &sum_df_ms);
@@ -948,7 +983,16 @@ int main(int argc, char **argv) {
                     sum_moe += st.moe_cpu_ms; sum_io += st.io_wait_ms; sum_lm += st.lm_head_ms;
                     tot_hits += st.hot_expert_hits; tot_cold += st.cold_expert_reads;
                     tot_active_exp += st.active_experts; tot_trunk_toks += 1;
-                    next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    if (forced_close_active) {
+                        if (forced_close_idx < forced_think_close_seq.size()) {
+                            next_tok = forced_think_close_seq[forced_close_idx++];
+                        } else {
+                            forced_close_active = false;
+                            next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                        }
+                    } else {
+                        next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+                    }
                     continue;
                 }
 
@@ -1157,13 +1201,15 @@ int main(int argc, char **argv) {
                     emit_piece(vtoks[k + 1]);
                     ++gen;
                     ++n_acc;
-                    if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && think_end_id >= 0) {
-                        // Thinking budget reached inside speculative batch: cleanly rollback remaining tail and close </think>!
+                    if (eff_think_budget > 0 && in_think && think_tok_cnt >= eff_think_budget && !forced_think_close_seq.empty()) {
+                        // Thinking budget reached inside speculative batch: rollback tail and inject bridge + </think>\n!
                         if (k + 1 < B_verify - 1) {
                             rt.rollback_to_snap(k + 1, pos + k + 2);
                             std::memcpy(rt.last_trunk_h.data(), rt.batch_h_nextn[k + 1].data(), Qwen4MoeRuntime::HC_DIM * sizeof(float));
                         }
-                        next_after = think_end_id;
+                        forced_close_active = true;
+                        forced_close_idx = 1;
+                        next_after = forced_think_close_seq[0];
                         hit_budget = true;
                         break;
                     }
