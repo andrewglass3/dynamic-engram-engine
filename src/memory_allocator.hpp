@@ -1,9 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <new>
+#include <type_traits>
 #include <sys/mman.h>
 
 namespace n100 {
@@ -15,7 +17,12 @@ public:
     AlignedBuffer() = default;
 
     explicit AlignedBuffer(std::size_t count, bool use_hugepage = true) : count_(count) {
+        static_assert(std::is_trivially_copyable_v<T>, "AlignedBuffer requires trivially copyable T");
         if (count == 0) return;
+        const std::size_t max_align = use_hugepage ? (2ULL * 1024ULL * 1024ULL) : 64ULL;
+        if (count > (SIZE_MAX - max_align) / sizeof(T)) {
+            throw std::bad_alloc();
+        }
         const std::size_t bytes = count * sizeof(T);
         const std::size_t align = (use_hugepage && bytes >= 65536) ? (2ULL * 1024ULL * 1024ULL) : 64ULL;
         const std::size_t alloc_bytes = ((bytes + align - 1) / align) * align;

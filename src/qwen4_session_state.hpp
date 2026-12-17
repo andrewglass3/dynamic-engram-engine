@@ -32,9 +32,9 @@ struct __attribute__((packed)) Qwen4SessionHeader {
     uint32_t reserved;
 };
 
-inline std::string resolve_session_state_path(const std::string &arg) {
+inline std::string resolve_session_state_path(const std::string &arg, bool restrict_to_dir = false) {
     if (arg.empty()) return "";
-    if (arg.find('/') != std::string::npos || arg.find('\\') != std::string::npos) {
+    if (!restrict_to_dir && (arg.find('/') != std::string::npos || arg.find('\\') != std::string::npos)) {
         return arg;
     }
     const char *home = std::getenv("HOME");
@@ -42,7 +42,10 @@ inline std::string resolve_session_state_path(const std::string &arg) {
                                      : std::filesystem::path("/tmp/n100-sessions");
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
-    std::string fname = arg;
+    std::string fname = restrict_to_dir ? std::filesystem::path(arg).filename().string() : arg;
+    if (fname.empty() || fname == "." || fname == ".." || fname.find('/') != std::string::npos || fname.find('\\') != std::string::npos) {
+        return "";
+    }
     if (fname.size() < 10 || fname.substr(fname.size() - 10) != ".n100state") fname += ".n100state";
     return (dir / fname).string();
 }
@@ -50,7 +53,7 @@ inline std::string resolve_session_state_path(const std::string &arg) {
 inline bool save_qwen4_session_state(
     const Qwen4MoeRuntime &rt, int cur_pos, const std::string &path,
     std::size_t *bytes_written_out = nullptr, std::string *err_out = nullptr) {
-    if (cur_pos < 0 || cur_pos > rt.max_seq_len) {
+    if (path.empty() || cur_pos < 0 || cur_pos > rt.max_seq_len) {
         if (err_out) *err_out = "Invalid session position";
         return false;
     }
@@ -153,6 +156,10 @@ inline bool save_qwen4_session_state(
 inline bool load_qwen4_session_state(
     Qwen4MoeRuntime &rt, const std::string &path, int &out_pos,
     std::size_t *bytes_read_out = nullptr, std::string *err_out = nullptr) {
+    if (path.empty()) {
+        if (err_out) *err_out = "Invalid empty session path";
+        return false;
+    }
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         if (err_out) *err_out = "Cannot open session state: " + path;
@@ -173,8 +180,11 @@ inline bool load_qwen4_session_state(
         if (err_out) *err_out = "Invalid session magic/version";
         return false;
     }
-    if (static_cast<int>(hdr.pos) > rt.max_seq_len) {
-        if (err_out) *err_out = "Saved session pos=" + std::to_string(hdr.pos) + " exceeds current --max-seq=" + std::to_string(rt.max_seq_len);
+    if (rt.max_seq_len < 0 ||
+        hdr.pos > static_cast<uint32_t>(rt.max_seq_len) ||
+        hdr.tok_hist_elems > hdr.pos ||
+        hdr.mtp_kv_valid_start > hdr.pos) {
+        if (err_out) *err_out = "Invalid session header bounds (pos=" + std::to_string(hdr.pos) + ", max_seq=" + std::to_string(rt.max_seq_len) + ")";
         return false;
     }
     if (hdr.dn_state_elems != rt.dn_state.size() || hdr.dn_conv_elems != rt.dn_conv_state.size() ||
@@ -245,6 +255,7 @@ inline bool load_qwen4_session_state(
     }
 
     if (!ok) {
+        rt.reset_state();
         if (err_out) *err_out = "Truncated or corrupted session file: " + path;
         return false;
     }

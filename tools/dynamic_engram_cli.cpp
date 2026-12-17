@@ -1728,6 +1728,10 @@ int main(int argc, char **argv) {
             }
             last_qsa_splice_ms   = Qwen4MoeRuntime::now_ms() - ts0;
             last_qsa_splice_hits = n_all;
+            // F-01: keep MTP blk.40 valid window >= pos_ref so it never attends to zeroed KV for spliced chunks
+            if (rt.mtp.loaded) {
+                rt.mtp.kv_valid_start = std::max(rt.mtp.kv_valid_start, pos_ref);
+            }
             // Zero-Prefill for DOC chunks: close the memory block and prefill ONLY the user's question (matches Exp #11D)!
             encode_plain("\n[/USER-ENGRAM MEMORY]\n" + pre_before_ue);
             return;
@@ -1831,6 +1835,10 @@ int main(int argc, char **argv) {
         std::memcpy(rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.data(), rt.dn_conv_state.byte_size());
         std::vector<float> saved_ple_conv(rt.ple_conv_state.data(), rt.ple_conv_state.data() + rt.ple_conv_state.size());
         std::vector<float> saved_trunk_h(rt.last_trunk_h.data(), rt.last_trunk_h.data() + rt.last_trunk_h.size());
+        std::vector<std::vector<float>> saved_idx_k_raw(rt.idx_k_raw.size());
+        for (std::size_t g = 0; g < rt.idx_k_raw.size(); ++g) {
+            saved_idx_k_raw[g].assign(rt.idx_k_raw[g].data(), rt.idx_k_raw[g].data() + rt.idx_k_raw[g].size());
+        }
 
         for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
         const double tp0 = Qwen4MoeRuntime::now_ms();
@@ -1856,6 +1864,11 @@ int main(int argc, char **argv) {
         std::memcpy(rt.dn_conv_state.data(), rt.dn_conv_state_snap[0].data(), rt.dn_conv_state.byte_size());
         std::memcpy(rt.ple_conv_state.data(), saved_ple_conv.data(), saved_ple_conv.size() * sizeof(float));
         std::memcpy(rt.last_trunk_h.data(), saved_trunk_h.data(), saved_trunk_h.size() * sizeof(float));
+        for (std::size_t g = 0; g < rt.idx_k_raw.size(); ++g) {
+            if (!saved_idx_k_raw[g].empty()) {
+                std::memcpy(rt.idx_k_raw[g].data(), saved_idx_k_raw[g].data(), saved_idx_k_raw[g].size() * sizeof(float));
+            }
+        }
         rt.has_last_trunk_h = had_trunk_h;
         rt.mtp.kv_valid_start = mtp_valid_before;
         if (static_cast<int>(rt.token_history.size()) > pos_before) {
@@ -1960,7 +1973,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (line.rfind("SAVE_STATE ", 0) == 0) {
-                const std::string spath = resolve_session_state_path(line.substr(11));
+                const std::string spath = resolve_session_state_path(line.substr(11), true);
                 std::size_t nbytes = 0;
                 std::string err;
                 const double ts0 = Qwen4MoeRuntime::now_ms();
@@ -1975,7 +1988,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (line.rfind("LOAD_STATE ", 0) == 0) {
-                const std::string spath = resolve_session_state_path(line.substr(11));
+                const std::string spath = resolve_session_state_path(line.substr(11), true);
                 std::size_t nbytes = 0;
                 std::string err;
                 const double ts0 = Qwen4MoeRuntime::now_ms();
@@ -2531,7 +2544,7 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 temp = std::clamp(static_cast<float>(std::atof(line.c_str() + 6)), 0.0f, 2.0f);
-                presence_penalty = (temp <= 1e-4f) ? 0.0f : (temp < 0.4f ? 0.15f : 0.50f);
+                if (!no_think) presence_penalty = (temp <= 1e-4f) ? 0.0f : (temp < 0.4f ? 0.15f : 0.50f);
                 std::printf("%s[T=%.2f, rp=%.2f, presence=%.2f]%s\n", C_DIM, temp, repeat_penalty, presence_penalty, C_RST);
                 continue;
             }

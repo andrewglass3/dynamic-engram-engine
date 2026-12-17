@@ -295,30 +295,50 @@ public:
             if (err_out) *err_out = "Cannot open User-Engram file: " + path;
             return false;
         }
+        std::error_code ec;
+        file_bytes = static_cast<std::size_t>(std::filesystem::file_size(path, ec));
+        if (ec || file_bytes < sizeof(hdr)) {
+            if (err_out) *err_out = "Invalid/truncated .engram_delta file size: " + path;
+            return false;
+        }
         f.read(reinterpret_cast<char *>(&hdr), sizeof(hdr));
         if (!f || hdr.magic != USER_ENGRAM_MAGIC || hdr.version != USER_ENGRAM_VERSION ||
-            hdr.d_model != USER_ENGRAM_D_MODEL || hdr.n_buckets == 0 || (hdr.n_buckets & (hdr.n_buckets - 1U)) != 0U) {
+            hdr.d_model != USER_ENGRAM_D_MODEL || hdr.n_buckets == 0 ||
+            hdr.n_buckets > (1U << 20) || (hdr.n_buckets & (hdr.n_buckets - 1U)) != 0U ||
+            hdr.n_sam_tokens > (1U << 24)) {
             if (err_out) *err_out = "Invalid .engram_delta header: " + path;
+            return false;
+        }
+        const uint64_t bkt_end = hdr.buckets_file_off + static_cast<uint64_t>(hdr.n_buckets) * USER_ENGRAM_SECTOR;
+        const uint64_t sam_end = hdr.sam_file_off + static_cast<uint64_t>(hdr.n_sam_tokens) * sizeof(int32_t);
+        if (bkt_end > file_bytes || (hdr.n_sam_tokens > 0 && sam_end > file_bytes)) {
+            if (err_out) *err_out = "Truncated .engram_delta payload: " + path;
             return false;
         }
 
         // Build compact L1 occupancy bitmap (reads only first 8 B of each 4 KiB bucket once at startup)
-        occupancy_bits.assign((hdr.n_buckets + 63U) / 64U, 0ULL);
+        occupancy_bits.assign((static_cast<std::size_t>(hdr.n_buckets) + 63ULL) / 64ULL, 0ULL);
         for (uint32_t b = 0; b < hdr.n_buckets; ++b) {
             f.seekg(static_cast<std::streamoff>(hdr.buckets_file_off + static_cast<uint64_t>(b) * USER_ENGRAM_SECTOR));
             uint64_t h = 0ULL;
-            f.read(reinterpret_cast<char *>(&h), sizeof(h));
+            if (!f.read(reinterpret_cast<char *>(&h), sizeof(h))) {
+                close_reader();
+                if (err_out) *err_out = "Truncated .engram_delta bucket header: " + path;
+                return false;
+            }
             if (h != 0ULL) occupancy_bits[b >> 6] |= (1ULL << (b & 63U));
         }
 
         if (hdr.n_sam_tokens > 0) {
             sam_tokens.resize(hdr.n_sam_tokens);
             f.seekg(static_cast<std::streamoff>(hdr.sam_file_off));
-            f.read(reinterpret_cast<char *>(sam_tokens.data()),
-                   static_cast<std::streamsize>(sam_tokens.size() * sizeof(int32_t)));
+            if (!f.read(reinterpret_cast<char *>(sam_tokens.data()),
+                        static_cast<std::streamsize>(sam_tokens.size() * sizeof(int32_t)))) {
+                close_reader();
+                if (err_out) *err_out = "Truncated .engram_delta SAM token pool: " + path;
+                return false;
+            }
         }
-        std::error_code ec;
-        file_bytes = static_cast<std::size_t>(std::filesystem::file_size(path, ec));
         f.close();
 
         direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);

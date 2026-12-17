@@ -142,7 +142,12 @@ inline QsaKvBlock qsa_kv_extract_pre_rope(const Qwen4MoeRuntime &rt, int src_sta
 }
 
 // Always applies exact partial NeoX RoPE phase shift (S1) at target position `dst_start`
-inline void qsa_kv_splice_with_rope(Qwen4MoeRuntime &rt, const QsaKvBlock &blk, int dst_start) {
+inline bool qsa_kv_splice_with_rope(Qwen4MoeRuntime &rt, const QsaKvBlock &blk, int dst_start) {
+    if (dst_start < 0 || blk.n_toks < 0 ||
+        dst_start > rt.max_seq_len - blk.n_toks ||
+        blk.n_gqa != static_cast<int>(rt.k_cache.size())) {
+        return false;
+    }
     constexpr int KVH  = Qwen4MoeRuntime::GQA_KV_HEADS;
     constexpr int HDIM = Qwen4MoeRuntime::GQA_HDIM;
 
@@ -179,6 +184,7 @@ inline void qsa_kv_splice_with_rope(Qwen4MoeRuntime &rt, const QsaKvBlock &blk, 
             }
         }
     }
+    return true;
 }
 
 inline bool qsa_kv_header_matches(const QsaKvFileHeader &hdr, uint32_t vocab_size, uint32_t n_gqa) noexcept {
@@ -249,6 +255,16 @@ inline bool qsa_kv_append_chunk(const std::string &path, const QsaKvBlock &blk, 
         fin.read(reinterpret_cast<char *>(&fhdr), sizeof(fhdr));
         if (fin && qsa_kv_header_matches(fhdr, vocab_size, static_cast<uint32_t>(blk.n_gqa))) {
             need_header = false;
+            // Skip append if an identical (chunk_key, n_toks) record already exists (prevents unbounded duplicate bloat)
+            while (fin) {
+                QsaKvRecHeader er{};
+                fin.read(reinterpret_cast<char *>(&er), sizeof(er));
+                if (!fin) break;
+                if (er.chunk_key == blk.chunk_key && static_cast<int>(er.n_toks) == blk.n_toks) {
+                    return true;
+                }
+                fin.seekg(static_cast<std::streamoff>(er.payload_bytes), std::ios::cur);
+            }
         }
     }
 

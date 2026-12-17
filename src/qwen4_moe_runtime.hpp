@@ -544,6 +544,7 @@ struct Qwen4MoeRuntime {
 
     void apply_partial_rope_neox(float *x, int n_heads, int hdim, int pos) const noexcept {
         constexpr int HALF = ROPE_DIM / 2;
+        if (pos < 0 || static_cast<std::size_t>(pos) * HALF >= rope_cos.size()) return;
         const float *cs = rope_cos.data() + static_cast<std::size_t>(pos) * HALF;
         const float *sn = rope_sin.data() + static_cast<std::size_t>(pos) * HALF;
         for (int h = 0; h < n_heads; ++h) {
@@ -1221,7 +1222,10 @@ struct Qwen4MoeRuntime {
                     const float *qh = q_cur + h * GQA_HDIM;
                     const float *gh = g_cur + h * GQA_HDIM;
                     float *oh = attn_out.data() + h * GQA_HDIM;
-                    std::vector<float> sc(static_cast<std::size_t>(n_att));
+                    alignas(32) float sc_stack[QSA_TOP_K];
+                    std::vector<float> sc_heap;
+                    float *sc = sc_stack;
+                    if (n_att > QSA_TOP_K) { sc_heap.resize(static_cast<std::size_t>(n_att)); sc = sc_heap.data(); }
                     float ms_v = -1e30f;
                     for (int idx = 0; idx < n_att; ++idx) {
                         const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
@@ -1353,7 +1357,6 @@ struct Qwen4MoeRuntime {
                 const std::size_t layer_eb = static_cast<std::size_t>(cache.layer_expert_bytes(l));
                 int hot_idx[TOP_K], cold_idx[TOP_K], n_hot = 0, n_cold = 0;
                 std::vector<IoReadReq> reqs;
-                reqs.reserve(TOP_K);
                 for (int k = 0; k < k_act; ++k) {
                     const int eid = top_e[k];
                     L.exp_profile_hits[static_cast<std::size_t>(eid)]++;
@@ -1376,7 +1379,7 @@ struct Qwen4MoeRuntime {
 
                 // Fused 1-Barrier 9-Expert Pool (1 Shared + up to 8 Hot experts in parallel across 3 cores!)
                 const int n_jobs = 1 + n_hot;
-                alignas(32) float thr_acc[4][D_MODEL];
+                alignas(64) float thr_acc[4][D_MODEL];
                 const int nt = std::min(std::max(num_threads, 1), 4);
                 for (int t = 0; t < nt; ++t) std::memset(thr_acc[t], 0, D_MODEL * sizeof(float));
 
@@ -1998,7 +2001,10 @@ struct Qwen4MoeRuntime {
                         const float *qh = q_cur + h * GQA_HDIM;
                         const float *gh = g_cur + h * GQA_HDIM;
                         float *oh = b_ao[b] + h * GQA_HDIM;
-                        std::vector<float> sc(static_cast<std::size_t>(n_att));
+                        alignas(32) float sc_stack[QSA_TOP_K];
+                        std::vector<float> sc_heap;
+                        float *sc = sc_stack;
+                        if (n_att > QSA_TOP_K) { sc_heap.resize(static_cast<std::size_t>(n_att)); sc = sc_heap.data(); }
                         float ms_v = -1e30f;
                         for (int idx = 0; idx < n_att; ++idx) {
                             const int t = use_sparse ? sel_pos[static_cast<std::size_t>(idx)] : idx;
