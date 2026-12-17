@@ -244,7 +244,9 @@ public:
         for (std::size_t i = 0; i < entries_.size(); ++i) {
             const auto &e = entries_[i];
             if (!e.ctx_index.ready()) continue;
-            const bool is_notes = (e.name == "session_notes" || e.name == "auto_learned");
+            const bool is_manual = (e.name == "session_notes");
+            const bool is_auto   = (e.name == "auto_learned");
+            const bool is_notes  = (is_manual || is_auto);
             const int req_chunks = is_notes ? 1 : std::max(1, max_chunks);
             const auto r = e.ctx_index.retrieve(
                 current_query, recent_user_queries, decode_fn,
@@ -253,9 +255,23 @@ public:
             if (r.num_chunks <= 0) continue;
 
             if (is_notes) {
-                if (notes_idx < 0 || r.top_score > notes_res.top_score) {
+                if (notes_idx < 0) {
                     notes_idx = static_cast<int>(i);
                     notes_res = r;
+                } else {
+                    // Both session_notes and auto_learned matched: keep manual (or higher-scoring) in notes_idx
+                    // and promote the other into best_main if no main document matched yet (enables full fusion!).
+                    const bool cur_is_manual = (entries_[static_cast<std::size_t>(notes_idx)].name == "session_notes");
+                    const bool take_new = (is_manual && !cur_is_manual) || (is_manual == cur_is_manual && r.top_score > notes_res.top_score);
+                    if (take_new) {
+                        if (best_main_idx < 0) { best_main_idx = notes_idx; best_main_res = notes_res; best_main_score = notes_res.top_score; }
+                        notes_idx = static_cast<int>(i);
+                        notes_res = r;
+                    } else if (best_main_idx < 0) {
+                        best_main_idx = static_cast<int>(i);
+                        best_main_res = r;
+                        best_main_score = r.top_score;
+                    }
                 }
             } else if (r.top_score > best_main_score) {
                 best_main_score = r.top_score;

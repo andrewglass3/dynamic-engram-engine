@@ -187,10 +187,22 @@ inline bool passes_declarative_prefilter(const std::string &raw_user_text,
     }
     static const std::unordered_set<std::string> Q_OPENERS = {
         "czy", "jaki", "jaka", "jakie", "ile", "gdzie", "kiedy", "dlaczego", "czemu", "co", "kto",
-        "jak", "podaj", "wyjasnij", "wyja\xC5\x9Bnij", "napisz", "przetlumacz", "przet\xC5\x82umacz",
-        "opisz", "powiedz", "what", "how", "why", "where", "when", "who", "which", "can", "could",
-        "write", "explain", "tell", "give", "show", "help", "ok"
+        "jak", "podaj", "opisz", "powiedz", "what", "how", "why", "where", "when", "who", "which",
+        "can", "could", "tell", "give", "show", "help", "ok"
     };
+    static const std::unordered_set<std::string> TASK_VERBS = {
+        "write", "find", "fix", "debug", "explain", "create", "generate", "implement", "refactor",
+        "translate", "summarize", "list", "compare", "calculate", "solve", "convert", "rewrite",
+        "check", "review", "test", "run", "build", "make", "napisz", "wyjasnij", "wyja\xC5\x9Bnij",
+        "przetlumacz", "przet\xC5\x82umacz", "znajdz", "znajd\xC5\xBA", "popraw", "zrob", "zr\xC3\xB3" "b", "policz"
+    };
+    if (!words.empty()) {
+        const std::size_t vi = (words[0] == "please" || words[0] == "prosze" || words[0] == "prosz\xC4\x99") ? 1 : 0;
+        if (vi < words.size() && TASK_VERBS.count(words[vi]) > 0) {
+            if (reject_reason_out) *reject_reason_out = "imperative_task_prompt";
+            return false;
+        }
+    }
     if (!words.empty() && Q_OPENERS.count(words[0]) > 0 && !has_period_before_q) {
         if (reject_reason_out) *reject_reason_out = "interrogative_opener";
         return false;

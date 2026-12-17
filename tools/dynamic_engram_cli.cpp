@@ -1758,12 +1758,13 @@ int main(int argc, char **argv) {
 
         auto t_pre  = gguf.encode(pre_before_ue + "[USER-ENGRAM MEMORY]\n");
         out_toks.insert(out_toks.end(), t_pre.begin(), t_pre.end());
+        const bool clean_delta_for_lazy_cache = (pos_ref <= 96); // Only lazy-cache .qsa_kv on Turn 1 (clean DeltaNet state!)
         for (int idx = n_all - 1; idx >= 0; --idx) {
             const auto &cp = preps[static_cast<std::size_t>(idx)];
             const int abs_start = pos_ref + static_cast<int>(out_toks.size());
             const int len = static_cast<int>(cp.toks.size());
             out_toks.insert(out_toks.end(), cp.toks.begin(), cp.toks.end());
-            if (!cp.hit && len > 0 && abs_start + len <= max_seq) {
+            if (clean_delta_for_lazy_cache && !cp.hit && len > 0 && abs_start + len <= max_seq) {
                 pending->push_back(PendingSave{cp.doc_path, cp.qpath, cp.key, abs_start, len, cp.start_tok, cp.end_tok});
             }
         }
