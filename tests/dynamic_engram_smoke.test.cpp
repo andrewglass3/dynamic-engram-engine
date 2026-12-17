@@ -763,6 +763,11 @@ int main() {
         // Ensure outer USER-ENGRAM header appears only once (no per-chunk repetition)
         assert(r_top2.inj.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]", 5) == std::string::npos);
         std::printf("[19/19] v0.9 Multi-Chunk Stitching (Top-2 non-overlapping MoE routing + clean boundaries) OK\n");
+
+        // Compact alphanumeric model code without space ("3256p" -> "3256") must match spaced "ST 3256 P"
+        const auto r_compact = lib.route_query("co wiesz o stiga 3256p?", {}, dec, 2, 180, 420, 4.5);
+        assert(r_compact.doc_idx >= 0 && r_compact.inj.num_chunks >= 1 && r_compact.inj.chunks[0].doc_name == "stiga_3256p");
+        std::printf("[20/20] Compact model code query matching (\"stiga 3256p\" -> \"ST 3256 P\") OK\n");
     }
 
     std::filesystem::remove(delta_path, ec);

@@ -556,11 +556,11 @@ int main(int argc, char **argv) {
                 std::error_code ec_rm;
                 std::filesystem::remove(qsa_path, ec_rm);
                 const double tq0 = Qwen4MoeRuntime::now_ms();
-                // Prime chat prefix (system + <|im_start|>user\n + single USER-ENGRAM header) once so precompiled QSA KV
-                // avoids pos=0 attention-sink distortion and matches Exp #11D clean boundaries identically.
+                // Prime chat prefix (system + single USER-ENGRAM header) once so precompiled QSA KV
+                // avoids pos=0 attention-sink distortion and matches Exp #11D Fast Path layout identically.
                 std::string chat_pre;
                 if (!system_prompt.empty()) chat_pre += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
-                chat_pre += "<|im_start|>user\n[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+                chat_pre += "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
                 const auto pre_toks = gguf.encode(chat_pre);
                 const int pre_len = static_cast<int>(pre_toks.size());
                 rt.reset_state();
@@ -739,12 +739,14 @@ int main(int argc, char **argv) {
                     pal.accent, max_seq / 1024, pal.rst);
         if (tc0 > 0.0) std::printf(" • CPU %.0f°C", tc0);
         std::printf("\n");
-        std::printf("%s│%s  %sTryb%s    %s%s%s • Top-P %.2f • Temp %.2f • Limit <think> %d\n",
+        std::printf("%s│%s  %sTryb%s    %s%s%s • MoE Top-P %.2f • Temp %.2f • ",
                     pal.border, pal.rst, pal.think, pal.rst,
                     pal.asst,
                     dflash2_active ? "DFlash2 Q4_0 + SAM-First"
                                    : (mtp_active ? "MTP blk.40 + SAM-First + FR-Spec" : "Standard B=1"),
-                    pal.rst, rt.moe_top_p, temp, think_budget);
+                    pal.rst, rt.moe_top_p, temp);
+        if (no_think) std::printf("Think OFF\n");
+        else          std::printf("Limit <think> %d\n", think_budget);
         if (!ue_lib.empty()) {
             const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
                              : (ue_lib.mode == UserEngramLibMode::PINNED ? "PINNED" : "OFF");
@@ -1708,17 +1710,26 @@ int main(int argc, char **argv) {
 
         // Fast Path: ALL chunks hit in `<name>.qsa_kv` and fit inside exact QSA full-attention window (<= 2048).
         // Exp #11D: stitch in REVERSED order ([#2][#1][Q]) so the top-ranked chunk (#1) sits closest to Q (eliminates recency bias).
+        // Populate rt.token_history with the spliced tokens so Engram N-gram hashes and SAM stay exact (no zero-hole).
         if (n_hits == n_all && pos_ref + total_chunk_toks + 128 <= Qwen4MoeRuntime::QSA_TOP_K) {
             const double ts0 = Qwen4MoeRuntime::now_ms();
+            if (static_cast<int>(rt.token_history.size()) < pos_ref + total_chunk_toks) {
+                rt.token_history.resize(static_cast<std::size_t>(pos_ref + total_chunk_toks), 0);
+            }
             for (int idx = n_all - 1; idx >= 0; --idx) {
                 const auto &cp = preps[static_cast<std::size_t>(idx)];
                 qsa_kv_splice_with_rope(rt, cp.blk, pos_ref);
+                if (!cp.toks.empty()) {
+                    const int copy_n = std::min<int>(cp.blk.n_toks, static_cast<int>(cp.toks.size()));
+                    std::memcpy(rt.token_history.data() + pos_ref, cp.toks.data(),
+                                static_cast<std::size_t>(copy_n) * sizeof(int32_t));
+                }
                 pos_ref += cp.blk.n_toks;
             }
             last_qsa_splice_ms   = Qwen4MoeRuntime::now_ms() - ts0;
             last_qsa_splice_hits = n_all;
-            // Zero-Prefill for DOC chunks: prefill ONLY the closing tag + user's question!
-            encode_plain(pre_before_ue);
+            // Zero-Prefill for DOC chunks: close the memory block and prefill ONLY the user's question (matches Exp #11D)!
+            encode_plain("\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + pre_before_ue);
             return;
         }
 
@@ -1758,18 +1769,26 @@ int main(int argc, char **argv) {
         out_toks.insert(out_toks.end(), t_post.begin(), t_post.end());
 
         if (!pending->empty()) {
-            for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
+            const bool clean_single_fp = (n_all == 1 && pending->size() == 1 &&
+                                          (*pending)[0].len >= 4 * static_cast<int>(t_usr.size()));
+            if (clean_single_fp) {
+                for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) rt.layers[static_cast<std::size_t>(l)].exp_profile_hits.fill(0);
+            }
             const int tot_pref_n = static_cast<int>(out_toks.size());
-            out_on_after_prefill = [&, pending, v_sz, tot_pref_n]() {
-                std::array<std::array<uint32_t, 256>, 40> lhits{};
-                for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) lhits[static_cast<std::size_t>(l)] = rt.layers[static_cast<std::size_t>(l)].exp_profile_hits;
-                const MoeFpSig lazy_sig = moe_fp_build_signature(lhits, tot_pref_n);
+            out_on_after_prefill = [&, pending, v_sz, tot_pref_n, clean_single_fp]() {
+                MoeFpSig lazy_sig{};
+                if (clean_single_fp) {
+                    std::array<std::array<uint32_t, 256>, 40> lhits{};
+                    for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) lhits[static_cast<std::size_t>(l)] = rt.layers[static_cast<std::size_t>(l)].exp_profile_hits;
+                    lazy_sig = moe_fp_build_signature(lhits, tot_pref_n);
+                }
                 for (const auto &ps : *pending) {
                     const auto blk = qsa_kv_extract_pre_rope(rt, ps.abs_start, ps.len, ps.key);
                     if (qsa_kv_append_chunk(ps.qpath, blk, v_sz)) {
                         ++last_qsa_lazy_saved;
                     }
-                    if (ps.end_tok > ps.start_tok) {
+                    // Only save `.moe_fp` when this turn contains a single clean chunk (prevents cross-chunk signature poisoning)
+                    if (clean_single_fp && ps.end_tok > ps.start_tok) {
                         if (moe_fp_append_record(moe_fp_companion_path(ps.doc_path), ps.start_tok, ps.end_tok, lazy_sig)) {
                             ue_lib.reload_moe_fp_for_path(ps.doc_path);
                         }
@@ -1839,6 +1858,9 @@ int main(int argc, char **argv) {
         std::memcpy(rt.last_trunk_h.data(), saved_trunk_h.data(), saved_trunk_h.size() * sizeof(float));
         rt.has_last_trunk_h = had_trunk_h;
         rt.mtp.kv_valid_start = mtp_valid_before;
+        if (static_cast<int>(rt.token_history.size()) > pos_before) {
+            rt.token_history.resize(static_cast<std::size_t>(pos_before));
+        }
         pos_ref = pos_before;
 
         sync_active_user_engram(routed.doc_idx);
@@ -2621,7 +2643,6 @@ int main(int argc, char **argv) {
                     pos, max_gen);
         run_turn_with_moe_fallback(pre_before_ue, prompt, post_user, pos, want_surprise, surprise_slice);
         if (want_surprise) try_auto_learn_fact(prompt, surprise_slice);
-        if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
         std::printf("--- OUTPUT END ---\n");
     }
     if (rt.probe_teal && rt.teal_rows > 0) {

@@ -608,16 +608,41 @@ private:
 
     static std::vector<std::string> extract_words(const std::string &txt) {
         std::vector<std::string> out;
+        auto push_norm = [&](const std::string &raw) {
+            const std::string norm = normalize_word(raw);
+            if (norm.empty()) return;
+            out.push_back(norm);
+            // Also emit >=3-digit numeric runs from mixed alphanumeric codes (e.g. "3256p" -> "3256", "st3256" -> "3256")
+            // so compact model codes without spaces match spaced manual entries like "ST 3256 P".
+            bool has_alpha = false;
+            for (unsigned char c : norm) {
+                if (std::isalpha(c)) { has_alpha = true; break; }
+            }
+            if (has_alpha) {
+                std::size_t i = 0;
+                while (i < norm.size()) {
+                    if (std::isdigit(static_cast<unsigned char>(norm[i]))) {
+                        const std::size_t j = i;
+                        while (i < norm.size() && std::isdigit(static_cast<unsigned char>(norm[i]))) ++i;
+                        if (i - j >= 3 && (i - j) < norm.size()) {
+                            out.push_back(norm.substr(j, i - j));
+                        }
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+        };
         std::string cur;
         for (unsigned char ch : txt) {
             if (is_word_byte(ch)) {
                 cur.push_back(static_cast<char>(ch));
             } else if (!cur.empty()) {
-                out.push_back(normalize_word(cur));
+                push_norm(cur);
                 cur.clear();
             }
         }
-        if (!cur.empty()) out.push_back(normalize_word(cur));
+        if (!cur.empty()) push_norm(cur);
         return out;
     }
 

@@ -40,6 +40,6 @@ exec "${ROOT_DIR}/build/dynamic_engram_cli" \
   --max-seq 16384 \
   --moe-top-p 1.00 \
   --gen 2048 \
-  --system "You are a helpful, concise assistant. Reply directly in the same language as the user." \
+  --system "You are a helpful, concise assistant. Reply directly in the same language as the user. Output only the final answer; never write internal reasoning, planning, or meta-commentary." \
   "${SAMPLING_ARGS[@]}" \
   "$@"
