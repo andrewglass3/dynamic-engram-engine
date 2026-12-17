@@ -77,7 +77,7 @@ public:
             static const char *SPIN[10] = {"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"};
             if (tok_cnt_ == 1 || (tok_cnt_ % 3) == 0) {
                 const char *sp = SPIN[(tok_cnt_ / 3) % 10];
-                std::printf("\r%s  %s %sMyślę...%s %s(%d tok • Ctrl+C przerywa)%s",
+                std::printf("\r%s  %s %sThinking...%s %s(%d tok • Ctrl+C interrupts)%s",
                             p_.accent, sp, p_.think, p_.rst, p_.border, tok_cnt_, p_.rst);
                 std::fflush(stdout);
             }
@@ -110,7 +110,7 @@ public:
             if (p_.ansi) std::printf("\r\033[K");
             else std::printf("\n");
             if (tok_cnt_ > 0) {
-                std::printf("%s  ╰─ 💭 Przemyślano w %d tok%s\n\n", p_.border, tok_cnt_, p_.rst);
+                std::printf("%s  ╰─ 💭 Thought for %d tok%s\n\n", p_.border, tok_cnt_, p_.rst);
             }
             std::fflush(stdout);
             return;

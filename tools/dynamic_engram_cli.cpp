@@ -1936,13 +1936,13 @@ int main(int argc, char **argv) {
                 first_turn = (pos == 0);
                 sys_primed = (pos > 0);
                 if (!json_chat) {
-                    std::printf("%s[Wczytano sesję %s: ctx %d/%d, %.1f MiB w %.0f ms]%s\n",
+                    std::printf("%s[Loaded session %s: ctx %d/%d, %.1f MiB in %.0f ms]%s\n",
                                 C_GRN, spath.c_str(), pos, max_seq,
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
                 }
             } else if (!json_chat) {
-                std::printf("%s[Błąd --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
+                std::printf("%s[Error --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
             }
         } else {
             load_or_build_sysprompt_cache(pos, sys_primed, false);
@@ -2035,25 +2035,25 @@ int main(int argc, char **argv) {
     } else if (chat_mode) {
         auto print_help = [&]() {
             std::printf(
-                "\n%s╭─ %sKomendy Qwen4-57B CLI%s %s───────────────────────────────────────────────────────╮%s\n"
-                "%s│%s  %s/think [dim|hide|off]%s  tryb myślenia (dim=ramka, hide=spinner, off=bez think)\n"
-                "%s│%s  %s/budget <N>%s            limit tokenów <think> (domyślnie 512, 0=bez limitu)\n"
-                "%s│%s  %s/code%s / %s/chat%s          szybki preset: Kod (T=0.0) / Czat PL (T=0.45)\n"
-                "%s│%s  %s/temp <F>%s / %s/gen <N>%s   temperatura (0.0–2.0) / limit tokenów odpowiedzi\n"
-                "%s│%s  %s/copy%s                  skopiuj ostatnią odpowiedź do schowka systemowego\n"
-                "%s│%s  %s/file <ścieżka>%s        wczytaj plik kodu/dokumentu do pytania\n"
-                "%s│%s  %s/paste%s                 tryb wieloliniowy (zakończ linią /end)\n"
-                "%s│%s  %s/save <ścieżka.md>%s     eksportuj całą rozmowę do pliku Markdown\n"
-                "%s│%s  %s/save-state <nazwa>%s    zapisz stan KV/DeltaNet na NVMe (~20 ms)\n"
-                "%s│%s  %s/load-state <nazwa>%s    wznów sesję z NVMe bez powtarzania prefillu\n"
-                "%s│%s  %s/states%s                lista zapisanych sesji (~/.cache/n100-sessions/)\n"
-                "%s│%s  %s/engrams%s / %s/engram <x>%s lista i przełączanie .engram_delta (nazwa|auto|off|rescan)\n"
-                "%s│%s  %s/ingest <plik> [nazwa]%s skompiluj PDF/DOCX/ODT/EPUB/CSV/TXT/MD do .engram_delta\n"
-                "%s│%s  %s/remember <tekst>%s      zapisz nowe ustalenie/regułę na stałe do .engram_delta (NVMe)\n"
-                "%s│%s  %s/notes [rm <N>|clear]%s  przeglądaj lub usuń zapisane notatki z /remember\n"
-                "%s│%s  %s/status%s / %s/stats%s       stan sprzętu i kontekstu / szczegółowe czasy warstw\n"
-                "%s│%s  %s/reset%s / %s/clear%s / %s/quit%s wyczyść pamięć rozmowy / ekran / wyjdź\n"
-                "%s│%s  %sCtrl+C%s w trakcie odpowiedzi przerywa generowanie • %sCtrl+Shift+V%s wkleja blok\n"
+                "\n%s╭─ %sQwen4-57B CLI Commands%s %s────────────────────────────────────────────────────────╮%s\n"
+                "%s│%s  %s/think [dim|hide|off]%s  thinking mode (dim=box, hide=spinner, off=no think)\n"
+                "%s│%s  %s/budget <N>%s            <think> token limit (default 512, 0=unlimited)\n"
+                "%s│%s  %s/code%s / %s/chat%s          quick preset: Code (T=0.0) / Chat (T=0.70)\n"
+                "%s│%s  %s/temp <F>%s / %s/gen <N>%s   temperature (0.0–2.0) / max response tokens\n"
+                "%s│%s  %s/copy%s                  copy last reply to system clipboard\n"
+                "%s│%s  %s/file <path>%s           load a code/document file into a question\n"
+                "%s│%s  %s/paste%s                 multiline mode (end with /end)\n"
+                "%s│%s  %s/save <path.md>%s        export full conversation to Markdown\n"
+                "%s│%s  %s/save-state <name>%s     save KV/DeltaNet state to NVMe (~20 ms)\n"
+                "%s│%s  %s/load-state <name>%s     resume session from NVMe without re-prefill\n"
+                "%s│%s  %s/states%s                list saved sessions (~/.cache/n100-sessions/)\n"
+                "%s│%s  %s/engrams%s / %s/engram <x>%s list and switch .engram_delta (name|auto|off|rescan)\n"
+                "%s│%s  %s/ingest <file> [name]%s  compile PDF/DOCX/ODT/EPUB/CSV/TXT/MD to .engram_delta\n"
+                "%s│%s  %s/remember <text>%s       persist a fact/rule to .engram_delta (NVMe)\n"
+                "%s│%s  %s/notes [rm <N>|clear]%s  list or remove saved notes from /remember\n"
+                "%s│%s  %s/status%s / %s/stats%s       hardware & context status / detailed layer timings\n"
+                "%s│%s  %s/reset%s / %s/clear%s / %s/quit%s clear conversation memory / screen / exit\n"
+                "%s│%s  %sCtrl+C%s interrupts generation • %sCtrl+Shift+V%s pastes a block\n"
                 "%s╰───────────────────────────────────────────────────────────────────────────────╯%s\n",
                 pal.border, pal.hdr, pal.rst, pal.border, pal.rst,
                 pal.border, pal.rst, pal.user, pal.rst,
@@ -2110,13 +2110,13 @@ int main(int argc, char **argv) {
                 first_turn = (pos == 0);
                 sys_primed = (pos > 0);
                 if (!json_chat) {
-                    std::printf("%s[Wczytano sesję %s: ctx %d/%d, %.1f MiB w %.0f ms]%s\n",
+                    std::printf("%s[Loaded session %s: ctx %d/%d, %.1f MiB in %.0f ms]%s\n",
                                 C_GRN, spath.c_str(), pos, max_seq,
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
                 }
             } else if (!json_chat) {
-                std::printf("%s[Błąd --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
+                std::printf("%s[Error --load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
             }
         } else {
             load_or_build_sysprompt_cache(pos, sys_primed, false);
@@ -2140,28 +2140,28 @@ int main(int argc, char **argv) {
             if (line == "/clear") { std::printf("\033[2J\033[H"); std::fflush(stdout); continue; }
             if (line == "/copy") {
                 if (last_answer_text.empty()) {
-                    std::printf("%s  [Brak odpowiedzi do skopiowania]%s\n", pal.warn, pal.rst);
+                    std::printf("%s  [No reply to copy]%s\n", pal.warn, pal.rst);
                 } else if (n100_tui::copy_text_to_clipboard(last_answer_text)) {
-                    std::printf("%s  ✓ Skopiowano ostatnią odpowiedź do schowka (%zu B)%s\n",
+                    std::printf("%s  ✓ Copied last reply to clipboard (%zu B)%s\n",
                                 pal.ok, last_answer_text.size(), pal.rst);
                 } else {
-                    std::printf("%s  [Brak xclip/xsel — zainstaluj: sudo apt install xclip]%s\n", pal.warn, pal.rst);
+                    std::printf("%s  [Missing xclip/xsel — install: sudo apt install xclip]%s\n", pal.warn, pal.rst);
                 }
                 continue;
             }
             if (line == "/code") {
                 temp = 0.0f; repeat_penalty = 1.0f; presence_penalty = 0.0f;
-                std::printf("%s  ✓ Preset Kod / Matematyka (T=0.00, rp=1.00, presence=0.00)%s\n", pal.ok, pal.rst);
+                std::printf("%s  ✓ Preset Code / Math (T=0.00, rp=1.00, presence=0.00)%s\n", pal.ok, pal.rst);
                 continue;
             }
             if (line == "/chat" || line == "/pl") {
                 temp = 0.70f; repeat_penalty = 1.10f; presence_penalty = 0.50f;
-                std::printf("%s  ✓ Preset Czat PL (T=0.70, rp=1.10, presence=0.50)%s\n", pal.ok, pal.rst);
+                std::printf("%s  ✓ Preset Chat (T=0.70, rp=1.10, presence=0.50)%s\n", pal.ok, pal.rst);
                 continue;
             }
             if (line == "/engrams") {
                 if (ue_lib.empty()) {
-                    std::printf("%s  [Brak załadowanych plików .engram_delta — użyj --user-engram lub --user-engram-dir]%s\n",
+                    std::printf("%s  [No .engram_delta files loaded — use --user-engram or --user-engram-dir]%s\n",
                                 pal.think, pal.rst);
                 } else {
                     const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
@@ -2172,7 +2172,7 @@ int main(int argc, char **argv) {
                         const auto &e = ue_lib.entries()[i];
                         const bool is_act = (static_cast<int>(i) == ue_lib.active_io_idx && rt.user_engram_enabled);
                         const bool is_pin = (ue_lib.mode == UserEngramLibMode::PINNED && static_cast<int>(i) == ue_lib.pinned_idx);
-                        std::printf("    %s%-24s%s  %5.1f MiB · %u/%u wpisów · %u SAM tok%s%s\n",
+                        std::printf("    %s%-24s%s  %5.1f MiB · %u/%u entries · %u SAM tok%s%s\n",
                                     is_act ? pal.ok : pal.user, e.name.c_str(), pal.rst,
                                     static_cast<double>(e.file_bytes) / (1024.0 * 1024.0),
                                     e.hdr.n_entries, e.hdr.n_buckets, e.hdr.n_sam_tokens,
@@ -2186,34 +2186,34 @@ int main(int argc, char **argv) {
                 if (arg.empty()) {
                     const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "auto"
                                      : (ue_lib.mode == UserEngramLibMode::PINNED ? "pinned" : "off");
-                    std::printf("%s  [User-Engram: tryb=%s, aktywny=%s | Użycie: /engram <nazwa|auto|off|rescan>]%s\n",
+                    std::printf("%s  [User-Engram: mode=%s, active=%s | Usage: /engram <name|auto|off|rescan>]%s\n",
                                 pal.think, mstr, ue_lib.active_name().c_str(), pal.rst);
                 } else if (arg == "off") {
                     ue_lib.set_off();
                     sync_active_user_engram(-1);
-                    std::printf("%s  ✓ User-Engram wyłączony (0 narzutu I/O i prefill)%s\n", pal.ok, pal.rst);
+                    std::printf("%s  ✓ User-Engram disabled (0 I/O & prefill overhead)%s\n", pal.ok, pal.rst);
                 } else if (arg == "auto") {
                     if (ue_lib.empty()) {
-                        std::printf("%s  [Brak plików .engram_delta w bibliotece]%s\n", pal.warn, pal.rst);
+                        std::printf("%s  [No .engram_delta files in library]%s\n", pal.warn, pal.rst);
                     } else {
                         ue_lib.set_auto();
-                        std::printf("%s  ✓ User-Engram: tryb AUTO (%zu dokumentów)%s\n",
+                        std::printf("%s  ✓ User-Engram: AUTO mode (%zu doc(s))%s\n",
                                     pal.ok, ue_lib.entries().size(), pal.rst);
                     }
                 } else if (arg == "rescan") {
                     if (ue_lib.source_dir.empty()) {
-                        std::printf("%s  [Nie podano --user-engram-dir]%s\n", pal.warn, pal.rst);
+                        std::printf("%s  [Missing --user-engram-dir]%s\n", pal.warn, pal.rst);
                     } else {
                         const int n = ue_lib.scan_directory(ue_lib.source_dir, decode_tok_fn);
-                        std::printf("%s  ✓ Odświeżono katalog %s (%d plików .engram_delta)%s\n",
+                        std::printf("%s  ✓ Rescanned directory %s (%d .engram_delta file(s))%s\n",
                                     pal.ok, ue_lib.source_dir.c_str(), n, pal.rst);
                     }
                 } else if (ue_lib.pin_by_name(arg)) {
                     sync_active_user_engram(ue_lib.pinned_idx);
-                    std::printf("%s  ✓ Przełączono User-Engram na: %s (bez restartu silnika)%s\n",
+                    std::printf("%s  ✓ Switched User-Engram to: %s (no restart)%s\n",
                                 pal.ok, ue_lib.active_name().c_str(), pal.rst);
                 } else {
-                    std::printf("%s  [Nie znaleziono dokumentu '%s' — wpisz /engrams aby zobaczyć listę]%s\n",
+                    std::printf("%s  [Document '%s' not found — type /engrams to list]%s\n",
                                 pal.warn, arg.c_str(), pal.rst);
                 }
                 continue;
@@ -2222,7 +2222,7 @@ int main(int argc, char **argv) {
                 std::string note = (line.size() > 10) ? line.substr(10) : "";
                 while (!note.empty() && (note.front() == ' ' || note.front() == '\t')) note.erase(note.begin());
                 if (note.empty()) {
-                    std::printf("%s  [Użycie: /remember <fakt lub reguła do zapamiętania na NVMe>]%s\n", pal.think, pal.rst);
+                    std::printf("%s  [Usage: /remember <fact or rule to persist on NVMe>]%s\n", pal.think, pal.rst);
                     continue;
                 }
                 // Choose target .engram_delta: pinned file, or <dir>/session_notes.engram_delta, or ~/.cache/n100-engrams/session_notes.engram_delta
@@ -2254,7 +2254,7 @@ int main(int argc, char **argv) {
 
                 std::string aerr;
                 if (!append_live_note_to_engram_delta(target_path, note_toks, ctx_vec, rt.ple_cfg.eos_token_id, 1024, &aerr)) {
-                    std::printf("%s  [Błąd /remember: %s]%s\n", pal.err, aerr.c_str(), pal.rst);
+                    std::printf("%s  [Error /remember: %s]%s\n", pal.err, aerr.c_str(), pal.rst);
                     continue;
                 }
                 const int idx = ue_lib.add_file(target_path, decode_tok_fn, &aerr);
@@ -2266,7 +2266,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 const double tr_ms = Qwen4MoeRuntime::now_ms() - tr0;
-                std::printf("%s  ✓ Zapamiętano w %s (%zu tok, %.1f ms, VmRSS %.2f GiB) — aktywne od razu!%s\n",
+                std::printf("%s  ✓ Remembered in %s (%zu tok, %.1f ms, VmRSS %.2f GiB) — active immediately!%s\n",
                             pal.ok, std::filesystem::path(target_path).filename().c_str(),
                             note_toks.size(), tr_ms, read_vmrss_mib() / 1024.0, pal.rst);
                 continue;
@@ -2275,7 +2275,7 @@ int main(int argc, char **argv) {
                 const std::string raw_args = (line.size() > 8) ? line.substr(8) : "";
                 std::string src_file, alias;
                 if (!parse_ingest_command_args(raw_args, src_file, alias)) {
-                    std::printf("%s  [Użycie: /ingest <ścieżka.pdf|.txt|.md> [opcjonalna_nazwa]]%s\n", pal.think, pal.rst);
+                    std::printf("%s  [Usage: /ingest <path.pdf|.txt|.md> [optional_name]]%s\n", pal.think, pal.rst);
                     continue;
                 }
                 std::string out_dir = ue_lib.source_dir;
@@ -2292,7 +2292,7 @@ int main(int argc, char **argv) {
                 IngestSummary isum{};
                 std::string ierr;
                 if (!run_ingest_document(src_file, dst_file, &isum, &ierr)) {
-                    std::printf("%s  [Błąd /ingest: %s]%s\n", pal.err, ierr.c_str(), pal.rst);
+                    std::printf("%s  [Error /ingest: %s]%s\n", pal.err, ierr.c_str(), pal.rst);
                     continue;
                 }
                 // Live ingest reuses iGPU/DeltaNet buffers -> reset chat KV/DeltaNet cleanly and re-prime system prompt
@@ -2307,13 +2307,13 @@ int main(int argc, char **argv) {
                 std::string lerr;
                 const int idx = ue_lib.add_file(dst_file, decode_tok_fn, &lerr);
                 if (idx < 0) {
-                    std::printf("%s  [Zapisano, ale błąd ładowania: %s]%s\n", pal.err, lerr.c_str(), pal.rst);
+                    std::printf("%s  [Saved, but load error: %s]%s\n", pal.err, lerr.c_str(), pal.rst);
                     continue;
                 }
                 if (ue_lib.mode == UserEngramLibMode::OFF) ue_lib.set_auto();
                 ue_lib.active_io_idx = -1;
                 sync_active_user_engram(idx);
-                std::printf("%s  ✓ Dodano %s.engram_delta (%.2f MiB · %u/%u wpisów · %zu SAM tok · %.1f s · VmRSS %.2f GiB) — aktywne w trybie AUTO (kontekst czatu zresetowany)%s\n",
+                std::printf("%s  ✓ Added %s.engram_delta (%.2f MiB · %u/%u entries · %zu SAM tok · %.1f s · VmRSS %.2f GiB) — active in AUTO (chat context reset)%s\n",
                             pal.ok, stem.c_str(),
                             static_cast<double>(isum.out_bytes) / (1024.0 * 1024.0),
                             isum.n_entries, isum.n_buckets, isum.sam_tokens,
@@ -2347,7 +2347,7 @@ int main(int argc, char **argv) {
                 const std::size_t total_notes = manual_notes.size() + auto_notes.size();
                 if (arg.empty()) {
                     if (total_notes == 0) {
-                        std::printf("%s  [Brak zapisanych notatek — użyj /remember <tekst> lub podaj fakt w rozmowie]%s\n",
+                        std::printf("%s  [No saved notes — use /remember <text> or state a fact in chat]%s\n",
                                     pal.think, pal.rst);
                     } else {
                         std::printf("%s  Zapisane notatki (%zu: %zu [manual], %zu [auto]):%s\n",
@@ -2359,7 +2359,7 @@ int main(int argc, char **argv) {
                         for (const auto &n : auto_notes) {
                             std::printf("    %s%zu.%s %s[auto]%s   %s\n", pal.user, num++, pal.rst, pal.warn, pal.rst, n.c_str());
                         }
-                        std::printf("%s  (Użyj /notes rm <nr>, /notes clear [auto|manual])%s\n", pal.think, pal.rst);
+                        std::printf("%s  (Use /notes rm <n>, /notes clear [auto|manual])%s\n", pal.think, pal.rst);
                     }
                     continue;
                 }
@@ -2379,7 +2379,7 @@ int main(int argc, char **argv) {
                         reload_or_drop(auto_path, true);
                     }
                     if (!ok) {
-                        std::printf("%s  [Błąd /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                        std::printf("%s  [Error /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
                     } else {
                         std::printf("%s  ✓ Wyczyszczono notatki (%s).%s\n", pal.ok,
                                     (arg == "clear") ? "manual + auto" : arg.c_str(), pal.rst);
@@ -2389,7 +2389,7 @@ int main(int argc, char **argv) {
                 if (arg.rfind("rm ", 0) == 0) {
                     const int num = std::atoi(arg.substr(3).c_str());
                     if (num < 1 || static_cast<std::size_t>(num) > total_notes) {
-                        std::printf("%s  [Nieprawidłowy numer notatki: %d (dostępne 1..%zu)]%s\n",
+                        std::printf("%s  [Invalid note number: %d (available 1..%zu)]%s\n",
                                     pal.err, num, total_notes, pal.rst);
                         continue;
                     }
@@ -2402,7 +2402,7 @@ int main(int argc, char **argv) {
                         manual_notes.erase(manual_notes.begin() + static_cast<std::ptrdiff_t>(idx0));
                         if (!rewrite_session_notes_delta(manual_path, manual_notes, encode_note_fn, embed_note_tokens,
                                                          rt.ple_cfg.eos_token_id, 1024, &rerr)) {
-                            std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                            std::printf("%s  [Error /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
                             continue;
                         }
                         reload_or_drop(manual_path, manual_notes.empty());
@@ -2412,17 +2412,17 @@ int main(int argc, char **argv) {
                         auto_notes.erase(auto_notes.begin() + static_cast<std::ptrdiff_t>(aidx));
                         if (!rewrite_session_notes_delta(auto_path, auto_notes, encode_note_fn, embed_note_tokens,
                                                          rt.ple_cfg.eos_token_id, 1024, &rerr)) {
-                            std::printf("%s  [Błąd /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
+                            std::printf("%s  [Error /notes rm: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
                             continue;
                         }
                         reload_or_drop(auto_path, auto_notes.empty());
                     }
-                    std::printf("%s  ✓ Usunięto notatkę #%d [%s] (pozostało %zu): %s%s\n",
+                    std::printf("%s  ✓ Removed note #%d [%s] (%zu remaining): %s%s\n",
                                 pal.ok, num, is_auto ? "auto" : "manual",
                                 manual_notes.size() + auto_notes.size(), removed.c_str(), pal.rst);
                     continue;
                 }
-                std::printf("%s  [Użycie: /notes | /notes rm <nr> | /notes clear [auto|manual]]%s\n", pal.think, pal.rst);
+                std::printf("%s  [Usage: /notes | /notes rm <n> | /notes clear [auto|manual]]%s\n", pal.think, pal.rst);
                 continue;
             }
             if (line == "/reset") {
@@ -2442,7 +2442,7 @@ int main(int argc, char **argv) {
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
                 } else {
-                    std::printf("%s[Błąd /save-state: %s]%s\n", C_RED, err.c_str(), C_RST);
+                    std::printf("%s[Error /save-state: %s]%s\n", C_RED, err.c_str(), C_RST);
                 }
                 continue;
             }
@@ -2460,7 +2460,7 @@ int main(int argc, char **argv) {
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
                 } else {
-                    std::printf("%s[Błąd /load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
+                    std::printf("%s[Error /load-state: %s]%s\n", C_RED, err.c_str(), C_RST);
                 }
                 continue;
             }
@@ -2509,7 +2509,7 @@ int main(int argc, char **argv) {
             }
             if (line.rfind("/budget ", 0) == 0) {
                 think_budget = std::clamp(std::atoi(line.c_str() + 8), 0, 8192);
-                std::printf("%s[Budżet myślenia <think>: %d tok%s]%s\n", C_DIM, think_budget, think_budget == 0 ? " (bez limitu)" : "", C_RST);
+                std::printf("%s[Think budget <think>: %d tok%s]%s\n", C_DIM, think_budget, think_budget == 0 ? " (unlimited)" : "", C_RST);
                 continue;
             }
             if (line == "/think" || line.rfind("/think ", 0) == 0) {
@@ -2520,13 +2520,13 @@ int main(int argc, char **argv) {
                 else if (arg == "dim")    think_view = 1;
                 else if (arg == "hide")   think_view = 2;
                 no_think = (think_view == 0);
-                const char *tv = (think_view == 0) ? "off (bez <think>)" : (think_view == 1 ? "dim (szary tekst)" : "hide (tylko licznik)");
-                std::printf("%s[Tryb myślenia: %s]%s\n", C_DIM, tv, C_RST);
+                const char *tv = (think_view == 0) ? "off (no <think>)" : (think_view == 1 ? "dim (gray text)" : "hide (counter only)");
+                std::printf("%s[Thinking mode: %s]%s\n", C_DIM, tv, C_RST);
                 continue;
             }
             if (line == "/temp" || line.rfind("/temp ", 0) == 0) {
                 if (line.size() <= 6) {
-                    std::printf("%s[Użycie: /temp 0.70 (aktualnie: T=%.2f, rp=%.2f, presence=%.2f)]%s\n",
+                    std::printf("%s[Usage: /temp 0.70 (current: T=%.2f, rp=%.2f, presence=%.2f)]%s\n",
                                 C_DIM, temp, repeat_penalty, presence_penalty, C_RST);
                     continue;
                 }
@@ -2537,21 +2537,21 @@ int main(int argc, char **argv) {
             }
             if (line.rfind("/gen ", 0) == 0) {
                 max_gen = std::clamp(std::atoi(line.c_str() + 5), 32, 8192);
-                std::printf("%s[Limit odpowiedzi ustawiony na %d tokenów]%s\n", C_DIM, max_gen, C_RST);
+                std::printf("%s[Response limit set to %d tokens]%s\n", C_DIM, max_gen, C_RST);
                 continue;
             }
             if (line.rfind("/save ", 0) == 0) {
                 const std::string spath = line.substr(6);
                 std::ofstream out(spath);
-                if (!out) { std::printf("%s[Nie można zapisać do: %s]%s\n", C_RED, spath.c_str(), C_RST); continue; }
+                if (!out) { std::printf("%s[Cannot write to: %s]%s\n", C_RED, spath.c_str(), C_RST); continue; }
                 for (const auto &kv : transcript) {
-                    out << "### Ty\n\n" << kv.first << "\n\n### Qwen4-57B\n\n" << kv.second << "\n\n---\n\n";
+                    out << "### User\n\n" << kv.first << "\n\n### Qwen4-57B\n\n" << kv.second << "\n\n---\n\n";
                 }
-                std::printf("%s[Zapisano %zu tur do %s]%s\n", C_GRN, transcript.size(), spath.c_str(), C_RST);
+                std::printf("%s[Saved %zu turn(s) to %s]%s\n", C_GRN, transcript.size(), spath.c_str(), C_RST);
                 continue;
             }
             if (line == "/paste") {
-                std::printf("%s[Tryb wieloliniowy — wklej tekst, zakończ linią /end]%s\n", C_DIM, C_RST);
+                std::printf("%s[Multiline mode — paste text, finish with /end]%s\n", C_DIM, C_RST);
                 std::string multi, ml;
                 while (std::getline(std::cin, ml)) {
                     if (!ml.empty() && ml.back() == '\r') ml.pop_back();
@@ -2567,15 +2567,15 @@ int main(int argc, char **argv) {
                     if (const char *home = std::getenv("HOME")) fpath = std::string(home) + fpath.substr(1);
                 }
                 std::ifstream pf(fpath, std::ios::binary);
-                if (!pf) { std::printf("%s[Nie można otworzyć pliku: %s]%s\n", C_RED, fpath.c_str(), C_RST); continue; }
+                if (!pf) { std::printf("%s[Cannot open file: %s]%s\n", C_RED, fpath.c_str(), C_RST); continue; }
                 std::string content((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
-                std::printf("%s[Wczytano %zu B z %s — wpisz pytanie do pliku (Enter = podsumuj)]%s\n%sPytanie ›%s ",
+                std::printf("%s[Loaded %zu B from %s — enter question (Enter = summarize)]%s\n%sQuestion ›%s ",
                             C_DIM, content.size(), fpath.c_str(), C_RST, C_CYAN, C_RST);
                 std::fflush(stdout);
                 std::string q;
                 if (!std::getline(std::cin, q)) break;
-                if (q.empty()) q = "Przeanalizuj i zwięźle podsumuj powyższy plik po polsku.";
-                line = "Plik (" + fpath + "):\n```\n" + content + "\n```\n\n" + q;
+                if (q.empty()) q = "Analyze and concisely summarize the file above.";
+                line = "File (" + fpath + "):\n```\n" + content + "\n```\n\n" + q;
             }
 
             last_ue_inj = UserEngramInjectResult{};
@@ -2616,7 +2616,7 @@ int main(int argc, char **argv) {
         save_hot_expert_profile(rt, hot_profile_path);
         if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
     } else {
-        if (prompt.empty()) prompt = "Jaka jest stolica województwa świętokrzyskiego i łódzkiego? Odpowiedz krótko po polsku.";
+        if (prompt.empty()) prompt = "What is the capital of France and Germany? Answer concisely.";
         int pos = 0;
         bool sys_primed = false;
         load_or_build_sysprompt_cache(pos, sys_primed, false);

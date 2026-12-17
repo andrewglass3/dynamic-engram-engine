@@ -273,7 +273,7 @@ public:
                         }
                         if (lines > 1) {
                             buf.insert(cursor, norm);
-                            std::printf("\n%s  📋 Wklejono %d linii (%zu B)%s\n",
+                            std::printf("\n%s  📋 Pasted %d lines (%zu B)%s\n",
                                         dim_col, lines, norm.size(), rst_col);
                             std::fflush(stdout);
                             out = std::move(buf);
