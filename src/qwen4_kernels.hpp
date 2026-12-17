@@ -764,18 +764,34 @@ inline void qwen4_ple_forward_token(
     const int hist = (conv_kernel - 1) * dilation;
     const float inv_sqrt_d = 1.0f / std::sqrt(static_cast<float>(n_embd));
 
-    std::vector<float> key(static_cast<std::size_t>(hc_dim));
-    std::vector<float> value(static_cast<std::size_t>(n_embd));
-    std::vector<float> query(static_cast<std::size_t>(hc_dim));
-    gemv_ggml_avx2(w_ple_key,   t_ple_key,   ple_emb, key.data(),   hc_dim, n_embd, num_threads);
-    gemv_ggml_avx2(w_ple_value, t_ple_value, ple_emb, value.data(), n_embd, n_embd, num_threads);
+    alignas(32) float key_stack[8192];
+    alignas(32) float value_stack[2048];
+    alignas(32) float query_stack[8192];
+    alignas(32) float gated_stack[8192];
+    alignas(32) float normed_stack[8192];
+    std::vector<float> heap_scratch;
+    float *key = key_stack;
+    float *value = value_stack;
+    float *query = query_stack;
+    float *gated = gated_stack;
+    float *normed = normed_stack;
+    if (hc_dim > 8192 || n_embd > 2048) {
+        const std::size_t hcd = static_cast<std::size_t>(hc_dim);
+        const std::size_t ned = static_cast<std::size_t>(n_embd);
+        heap_scratch.resize(4ULL * hcd + ned);
+        key    = heap_scratch.data();
+        value  = key + hcd;
+        query  = value + ned;
+        gated  = query + hcd;
+        normed = gated + hcd;
+    }
+    gemv_ggml_avx2(w_ple_key,   t_ple_key,   ple_emb, key,   hc_dim, n_embd, num_threads);
+    gemv_ggml_avx2(w_ple_value, t_ple_value, ple_emb, value, n_embd, n_embd, num_threads);
 
-    std::vector<float> gated(static_cast<std::size_t>(hc_dim));
-    std::vector<float> normed(static_cast<std::size_t>(hc_dim));
     float alpha_sum = 0.0f;
     for (int c = 0; c < hc; ++c) {
-        q4_rms_norm_vec(key.data() + c * n_embd, w_norm_key + c * n_embd, key.data() + c * n_embd, n_embd, eps);
-        q4_rms_norm_vec(res_hc + c * n_embd, w_norm_query + c * n_embd, query.data() + c * n_embd, n_embd, eps);
+        q4_rms_norm_vec(key + c * n_embd, w_norm_key + c * n_embd, key + c * n_embd, n_embd, eps);
+        q4_rms_norm_vec(res_hc + c * n_embd, w_norm_query + c * n_embd, query + c * n_embd, n_embd, eps);
         double dot = 0.0;
         for (int d = 0; d < n_embd; ++d) dot += static_cast<double>(key[c * n_embd + d]) * static_cast<double>(query[c * n_embd + d]);
         const float s = static_cast<float>(dot) * inv_sqrt_d;
@@ -784,7 +800,7 @@ inline void qwen4_ple_forward_token(
         const float g = q4_sigmoid(sgn * mag);
         alpha_sum += g;
         for (int d = 0; d < n_embd; ++d) gated[c * n_embd + d] = value[d] * g;
-        q4_rms_norm_vec(gated.data() + c * n_embd, w_norm_conv + c * n_embd, normed.data() + c * n_embd, n_embd, eps);
+        q4_rms_norm_vec(gated + c * n_embd, w_norm_conv + c * n_embd, normed + c * n_embd, n_embd, eps);
     }
     if (out_alpha_mean) *out_alpha_mean = alpha_sum / static_cast<float>(std::max(1, hc));
 

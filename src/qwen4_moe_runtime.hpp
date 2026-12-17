@@ -814,16 +814,41 @@ struct Qwen4MoeRuntime {
         if (!cache.open_existing(cache_path)) throw std::runtime_error("Cannot open Qwen4 SSD cache: " + cache_path);
         hot_experts_per_layer = std::clamp(hot_experts, 0, N_EXPERTS);
 
-        const std::size_t dense_bytes = static_cast<std::size_t>(cache.hdr.experts_off - cache.hdr.dense_off);
-        const uint8_t *dense_base = nullptr;
+        // When use_exact_q8_hc is active (Q4_0 or Q8_0 HC loaded separately), skip the unused
+        // A2-8L HC copies inside the on-disk cache (~122.5 MiB saved in RAM/UMA & startup I/O).
+        std::array<std::size_t, N_LAYERS> dense_mem_off{};
+        std::size_t dense_bytes = 0;
+        if (use_exact_q8_hc) {
+            for (int l = 0; l < N_LAYERS; ++l) {
+                dense_mem_off[static_cast<std::size_t>(l)] = dense_bytes;
+                dense_bytes += q35_align_4k(q4_dense_core_layer_bytes(l));
+            }
+        } else {
+            for (int l = 0; l < N_LAYERS; ++l) {
+                dense_mem_off[static_cast<std::size_t>(l)] = static_cast<std::size_t>(cache.hdr.dense_layer_off[l]);
+            }
+            dense_bytes = static_cast<std::size_t>(cache.hdr.experts_off - cache.hdr.dense_off);
+        }
+
+        uint8_t *dense_mut = nullptr;
         if (use_igpu_prefill && igpu_prefill.init(dense_bytes)) {
-            pread_all_fd(cache.mmap_fd, igpu_prefill.dense_ptr(), dense_bytes, cache.hdr.dense_off);
-            dense_base = igpu_prefill.dense_ptr();
+            dense_mut = igpu_prefill.dense_ptr();
         } else {
             dense_ram = AlignedBuffer<uint8_t>(dense_bytes, true);
-            pread_all_fd(cache.mmap_fd, dense_ram.data(), dense_bytes, cache.hdr.dense_off);
-            dense_base = dense_ram.data();
+            dense_mut = dense_ram.data();
         }
+        if (use_exact_q8_hc) {
+            for (int l = 0; l < N_LAYERS; ++l) {
+                const std::size_t core_sz = q4_dense_core_layer_bytes(l);
+                const std::size_t aligned_sz = q35_align_4k(core_sz);
+                uint8_t *dst = dense_mut + dense_mem_off[static_cast<std::size_t>(l)];
+                pread_all_fd(cache.mmap_fd, dst, core_sz, cache.hdr.dense_off + cache.hdr.dense_layer_off[l]);
+                if (aligned_sz > core_sz) std::memset(dst + core_sz, 0, aligned_sz - core_sz);
+            }
+        } else {
+            pread_all_fd(cache.mmap_fd, dense_mut, dense_bytes, cache.hdr.dense_off);
+        }
+        const uint8_t *dense_base = dense_mut;
 
         pinned_hot_ram = (hot_experts_per_layer > 0);
         if (pinned_hot_ram) {
@@ -874,7 +899,7 @@ struct Qwen4MoeRuntime {
                     L.hc_ffn_up_ram.resize(sz_fu);         pread_all_fd(gguf.fd, L.hc_ffn_up_ram.data(),        sz_fu,  gguf.data_base + gguf.get_tensor(p + "hc_ffn_up.weight").offset);
                 }
             }
-            const uint8_t *dp = dense_base + cache.hdr.dense_layer_off[l];
+            const uint8_t *dp = dense_base + dense_mem_off[static_cast<std::size_t>(l)];
             if (L.is_full_attn) {
                 L.c_attn_q = dp; dp += q35_a2_8l_bytes(8192, 2048);
                 L.c_attn_k = dp; dp += q35_a2_8l_bytes(512,  2048);
@@ -888,10 +913,14 @@ struct Qwen4MoeRuntime {
             L.c_sh_g = dp; dp += q35_a2_8l_bytes(512,  2048);
             L.c_sh_u = dp; dp += q35_a2_8l_bytes(512,  2048);
             L.c_sh_d = dp; dp += q35_a2_8l_bytes(2048, 512);
-            L.c_hc_attn_down = dp; dp += q35_a2_8l_bytes(256,  8192);
-            L.c_hc_attn_up   = dp; dp += q35_a2_8l_bytes(8192, 256);
-            L.c_hc_ffn_down  = dp; dp += q35_a2_8l_bytes(256,  8192);
-            L.c_hc_ffn_up    = dp;
+            if (!use_exact_q8_hc) {
+                L.c_hc_attn_down = dp; dp += q35_a2_8l_bytes(256,  8192);
+                L.c_hc_attn_up   = dp; dp += q35_a2_8l_bytes(8192, 256);
+                L.c_hc_ffn_down  = dp; dp += q35_a2_8l_bytes(256,  8192);
+                L.c_hc_ffn_up    = dp;
+            } else {
+                L.c_hc_attn_down = L.c_hc_attn_up = L.c_hc_ffn_down = L.c_hc_ffn_up = nullptr;
+            }
 
             const uint16_t *order = cache.hot_order(l);
             L.exp_to_slot.fill(-1);

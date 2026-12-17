@@ -40,7 +40,7 @@ inline uint64_t q4_layer_seed(int l, int sub) noexcept {
     return 0x40A3B000ULL + static_cast<uint64_t>(l) * 16ULL + static_cast<uint64_t>(sub);
 }
 
-inline std::size_t q4_dense_layer_bytes(int l) noexcept {
+inline std::size_t q4_dense_core_layer_bytes(int l) noexcept {
     const bool is_full_attn = ((l + 1) % 4 == 0);
     std::size_t sz = 0;
     if (is_full_attn) {
@@ -56,7 +56,12 @@ inline std::size_t q4_dense_layer_bytes(int l) noexcept {
     sz += q35_a2_8l_bytes(512,  2048); // ffn_gate_shexp
     sz += q35_a2_8l_bytes(512,  2048); // ffn_up_shexp
     sz += q35_a2_8l_bytes(2048, 512);  // ffn_down_shexp
-    // 4-Branch Hyper-Connections low-rank down/up in A2-8L (saves 234 MiB RAM & 10.6 ms/tok!)
+    return sz;
+}
+
+inline std::size_t q4_dense_layer_bytes(int l) noexcept {
+    std::size_t sz = q4_dense_core_layer_bytes(l);
+    // 4-Branch Hyper-Connections low-rank down/up in A2-8L (used only when !use_exact_q8_hc)
     sz += q35_a2_8l_bytes(256,  8192); // hc_attn_down
     sz += q35_a2_8l_bytes(8192, 256);  // hc_attn_up
     sz += q35_a2_8l_bytes(256,  8192); // hc_ffn_down
