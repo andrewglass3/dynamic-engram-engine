@@ -847,7 +847,7 @@ int main(int argc, char **argv) {
             if (show_pref_prog && chat_mode && use_ansi && !json_chat) {
                 const std::string bar0 = n100_tui::make_bar(0.0, 16);
                 std::fprintf(stderr, "\r\033[38;2;96;165;250m  %s [%s]\033[0m \033[38;2;125;133;144m0/%d tok...\033[0m",
-                             has_ue_ctx ? "Czytam dokument + pytanie" : "Przetwarzam pytanie", bar0.c_str(), n_in);
+                             has_ue_ctx ? "Reading document + prompt" : "Processing prompt", bar0.c_str(), n_in);
                 std::fflush(stderr);
             }
             auto prog = [](int done, int total, double elapsed_ms) {
@@ -1394,7 +1394,7 @@ int main(int argc, char **argv) {
         if (chat_mode && !json_chat) {
             if (in_think) think_printer.finish(think_view);
             else          md_printer.finish();
-            if (g_stop_gen) std::printf("\n%s  ■ Przerwano generowanie%s", pal.warn, pal.rst);
+            if (g_stop_gen) std::printf("\n%s  ■ Generation interrupted%s", pal.warn, pal.rst);
         }
 
         const int dec_tokens = std::max(1, gen - 1);
@@ -2369,7 +2369,7 @@ int main(int argc, char **argv) {
                         std::printf("%s  [No saved notes — use /remember <text> or state a fact in chat]%s\n",
                                     pal.think, pal.rst);
                     } else {
-                        std::printf("%s  Zapisane notatki (%zu: %zu [manual], %zu [auto]):%s\n",
+                        std::printf("%s  Saved notes (%zu: %zu [manual], %zu [auto]):%s\n",
                                     pal.hdr, total_notes, manual_notes.size(), auto_notes.size(), pal.rst);
                         std::size_t num = 1;
                         for (const auto &n : manual_notes) {
@@ -2400,7 +2400,7 @@ int main(int argc, char **argv) {
                     if (!ok) {
                         std::printf("%s  [Error /notes clear: %s]%s\n", pal.err, rerr.c_str(), pal.rst);
                     } else {
-                        std::printf("%s  ✓ Wyczyszczono notatki (%s).%s\n", pal.ok,
+                        std::printf("%s  ✓ Cleared notes (%s).%s\n", pal.ok,
                                     (arg == "clear") ? "manual + auto" : arg.c_str(), pal.rst);
                     }
                     continue;
@@ -2447,7 +2447,7 @@ int main(int argc, char **argv) {
             if (line == "/reset") {
                 rt.reset_state(); pos = 0; first_turn = true; sys_primed = false; transcript.clear(); assistant_history.clear();
                 load_or_build_sysprompt_cache(pos, sys_primed, true);
-                std::printf("%s[Kontekst i stan DeltaNet/KV wyczyszczony]%s\n", C_YLW, C_RST);
+                std::printf("%s[Context and DeltaNet/KV state cleared]%s\n", C_YLW, C_RST);
                 continue;
             }
             if (line.rfind("/save-state ", 0) == 0) {
@@ -2456,7 +2456,7 @@ int main(int argc, char **argv) {
                 std::string err;
                 const double ts0 = Qwen4MoeRuntime::now_ms();
                 if (save_qwen4_session_state(rt, pos, spath, &nbytes, &err)) {
-                    std::printf("%s[Zapisano stan sesji -> %s (ctx %d, %.1f MiB w %.0f ms)]%s\n",
+                    std::printf("%s[Saved session state -> %s (ctx %d, %.1f MiB in %.0f ms)]%s\n",
                                 C_GRN, spath.c_str(), pos,
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
@@ -2474,7 +2474,7 @@ int main(int argc, char **argv) {
                     first_turn = (pos == 0);
                     transcript.clear();
                     assistant_history.clear();
-                    std::printf("%s[Wczytano stan sesji <- %s (ctx %d/%d, %.1f MiB w %.0f ms)]%s\n",
+                    std::printf("%s[Loaded session state <- %s (ctx %d/%d, %.1f MiB in %.0f ms)]%s\n",
                                 C_GRN, spath.c_str(), pos, max_seq,
                                 static_cast<double>(nbytes) / (1024.0 * 1024.0),
                                 Qwen4MoeRuntime::now_ms() - ts0, C_RST);
@@ -2498,7 +2498,7 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
-                if (cnt == 0) std::printf("%s[Brak zapisanych sesji w %s]%s\n", C_DIM, dir.c_str(), C_RST);
+                if (cnt == 0) std::printf("%s[No saved sessions in %s]%s\n", C_DIM, dir.c_str(), C_RST);
                 continue;
             }
             if (line == "/stats" || line.rfind("/stats ", 0) == 0) {
@@ -2511,7 +2511,7 @@ int main(int argc, char **argv) {
                                : (stats_mode == StatsMode::FULL)    ? StatsMode::OFF
                                                                     : StatsMode::COMPACT;
                 }
-                std::printf("%s[Tryb statystyk: %s]%s\n", C_DIM,
+                std::printf("%s[Stats mode: %s]%s\n", C_DIM,
                             stats_mode == StatsMode::COMPACT ? "compact" :
                             stats_mode == StatsMode::FULL    ? "full" : "off", C_RST);
                 continue;
