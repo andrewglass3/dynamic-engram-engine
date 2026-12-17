@@ -2029,7 +2029,7 @@ int main(int argc, char **argv) {
                 turn += "<|im_end|>\n";
             }
             turn += "<|im_start|>user\n" + user_msg + "<|im_end|>\n<|im_start|>assistant\n";
-            turn += no_think ? "<think></think>" : "<think>";
+            turn += no_think ? "<think>\n\n</think>\n\n" : "<think>";
             run_turn(gguf.encode(turn), pos, true);
         }
     } else if (chat_mode) {
@@ -2602,7 +2602,7 @@ int main(int argc, char **argv) {
             }
             pre_before_ue += "<|im_start|>user\n";
             const std::string post_user = std::string("<|im_end|>\n<|im_start|>assistant\n") +
-                                          (no_think ? "<think></think>" : "<think>");
+                                          (no_think ? "<think>\n\n</think>\n\n" : "<think>");
 
             PrefillSurpriseSlice surprise_slice{};
             const bool want_surprise = (!surprise_gate.cap_reached() &&
@@ -2634,7 +2634,7 @@ int main(int argc, char **argv) {
         if (!sys_primed && !system_prompt.empty()) pre_before_ue += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
         pre_before_ue += "<|im_start|>user\n";
         const std::string post_user = std::string("<|im_end|>\n<|im_start|>assistant\n") +
-                                      (no_think ? "<think></think>" : "<think>");
+                                      (no_think ? "<think>\n\n</think>\n\n" : "<think>");
 
         PrefillSurpriseSlice surprise_slice{};
         const bool want_surprise = (!user_engram_dir.empty() && !surprise_gate.cap_reached() &&
