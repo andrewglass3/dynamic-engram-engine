@@ -1712,6 +1712,12 @@ int main(int argc, char **argv) {
         // Exp #11D: stitch in REVERSED order ([#2][#1][Q]) so the top-ranked chunk (#1) sits closest to Q (eliminates recency bias).
         // Populate rt.token_history with the spliced tokens so Engram N-gram hashes and SAM stay exact (no zero-hole).
         if (n_hits == n_all && pos_ref + total_chunk_toks + 128 <= Qwen4MoeRuntime::QSA_TOP_K) {
+            // F-13: emit matching opening [USER-ENGRAM MEMORY] tag before splicing chunks (exact parity with Lazy Path & Exp #11D)
+            const auto open_toks = gguf.encode("[USER-ENGRAM MEMORY]\n");
+            if (!open_toks.empty() && pos_ref + static_cast<int>(open_toks.size()) + total_chunk_toks + 128 <= Qwen4MoeRuntime::QSA_TOP_K) {
+                rt.prefill_tokens(open_toks.data(), static_cast<int>(open_toks.size()), pos_ref, false, nullptr);
+                pos_ref += static_cast<int>(open_toks.size());
+            }
             const double ts0 = Qwen4MoeRuntime::now_ms();
             if (static_cast<int>(rt.token_history.size()) < pos_ref + total_chunk_toks) {
                 rt.token_history.resize(static_cast<std::size_t>(pos_ref + total_chunk_toks), 0);
