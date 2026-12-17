@@ -1417,7 +1417,7 @@ struct Qwen4MoeRuntime {
                     const int tid = omp_get_thread_num();
                     auto &loc_512 = thread_act_512[static_cast<std::size_t>(tid)];
                     alignas(32) float eg[MOE_INTER], eu[MOE_INTER], em[MOE_INTER], eo[D_MODEL];
-                    #pragma omp for schedule(dynamic, 1)
+                    #pragma omp for schedule(static, 1)
                     for (int ji = 0; ji < n_jobs; ++ji) {
                         if (ji == 0) {
                             gemv_a2_8l_tile256_raw(L.c_sh_g, MOE_INTER, D_MODEL, act_2048, eg, 1);

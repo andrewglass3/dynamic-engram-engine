@@ -158,4 +158,15 @@ inline int qwen4_multi_source_sam_lookup(
     return 0;
 }
 
+// Compute effective suffix draft token count after Exp #6 EVICT confidence capping
+// (match_len: 3->2, 4->3, 5->4, >=6->5 -> B=2..6). In SAM-only mode (no MTP blk.40),
+// require at least 2 draft tokens (B>=3) so 1-token guesses do not pay batch snapshot overhead.
+inline int qwen4_sam_only_batch_count(int n_suf, int match_len, bool sam_only_mode) noexcept {
+    if (n_suf <= 0) return 0;
+    const int evict_cap = (match_len <= 3) ? 2 : (match_len <= 4 ? 3 : (match_len <= 5 ? 4 : 5));
+    const int capped = std::min(n_suf, evict_cap);
+    if (sam_only_mode && capped < 2) return 0;
+    return capped;
+}
+
 } // namespace n100

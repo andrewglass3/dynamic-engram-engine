@@ -236,6 +236,7 @@ int main(int argc, char **argv) {
             "  --think-budget <N>    Max reasoning tokens inside <think> before forcing </think> (default: 512 in --chat, 0=unlimited)\n"
             "  --ue-think-budget <N> Tighter <think> budget when UE-ctx is injected (default: 48, 0=use --think-budget)\n"
             "  --mtp / --no-mtp      Enable/disable built-in MTP blk.40 B=2/B=3 lossless speculation (default: ON in cache mode)\n"
+            "  --sam-only            Disable MTP blk.40 (~528 MiB saved) but keep SAM-First B=3..6 batch verify (min_suf=2; rec. --hot-experts <= 152)\n"
             "  --mtp-conf <F>        Confidence gate p_draft >= F for B=2 verify (default: 0.55; 0 disables gate)\n"
             "  --mtp-k2-conf <F>     Confidence gate p_draft1 >= F to chain K=2 (B=3 verify, default: 0.90; 0/--no-mtp-k2 off)\n"
             "  --mtp-pos-off <N>     RoPE/KV position offset for blk.40 (default: 0)\n"
@@ -333,6 +334,7 @@ int main(int argc, char **argv) {
         else if (a == "--ue-think-budget" && i + 1 < argc) { ue_think_budget = std::clamp(std::atoi(argv[++i]), 0, 4096); }
         else if (a == "--mtp")                            use_mtp = true;
         else if (a == "--no-mtp")                         use_mtp = false;
+        else if (a == "--sam-only")                       { use_mtp = false; use_suffix_spec = true; }
         else if (a == "--mtp-pos-off" && i + 1 < argc)    mtp_pos_off = std::atoi(argv[++i]);
         else if (a == "--mtp-conf" && i + 1 < argc)       mtp_conf_thresh = static_cast<float>(std::atof(argv[++i]));
         else if (a == "--mtp-k2-conf" && i + 1 < argc)    { mtp_k2_conf = static_cast<float>(std::atof(argv[++i])); use_mtp_k2 = (mtp_k2_conf > 0.0f && mtp_k2_conf <= 1.0f); }
@@ -412,9 +414,10 @@ int main(int argc, char **argv) {
     if (!native_mode && hot_experts > 0) {
         const double avail_mib = read_mem_available_mib();
         const double mtp_mib = use_mtp ? (55.0 + static_cast<double>(mtp_cap_exps) * 1.69) : 0.0;
+        const double sam_snap_mib = (!use_mtp && use_suffix_spec) ? 180.0 : 0.0; // lazy B=3..6 dn_state_snap + batch_logits
         // Wave 7: INT8 KV (11 QSA layers incl. blk.40) + FP16 pooled idx_k + RoPE tables ~= 12.0 MiB per 1K tokens.
         const double kv_mib = (static_cast<double>(max_seq) / 1024.0) * (use_mtp ? 12.1 : 11.0);
-        const double base_mib = (use_q4_hc ? 1890.0 : 2050.0) + mtp_mib + kv_mib;
+        const double base_mib = (use_q4_hc ? 1890.0 : 2050.0) + mtp_mib + sam_snap_mib + kv_mib;
         const double per_exp_mib = (6.0 * static_cast<double>(Q35_EXPERT_A2_8L_TOTAL) +
                                     34.0 * static_cast<double>(Q35_EXPERT_H25_TOTAL)) / (1024.0 * 1024.0); // 37.44 MiB
         if (avail_mib > 0.0) {
@@ -425,6 +428,9 @@ int main(int argc, char **argv) {
                              avail_mib, hot_experts, safe_max);
                 hot_experts = safe_max;
             }
+        }
+        if (!use_mtp && use_suffix_spec && hot_experts > 152) {
+            std::fprintf(stderr, "[SAM-ONLY] Note: --hot-experts %d > 152; lazy B=3..6 snapshots use ~180 MiB (recommended <= 152 to avoid swap on 16 GB RAM).\n", hot_experts);
         }
     }
 
@@ -697,6 +703,7 @@ int main(int argc, char **argv) {
     rt.mtp_pos_offset = mtp_pos_off;
     bool mtp_active = false;
     bool dflash2_active = false;
+    bool sam_only_active = false;
     if (!dflash2_path.empty() && !native_mode) {
         dflash2_active = rt.enable_dflash2(dflash2_path);
         if (!dflash2_active) {
@@ -704,6 +711,9 @@ int main(int argc, char **argv) {
         }
     } else if (use_mtp && !native_mode) {
         mtp_active = rt.enable_mtp(mtp_cap_exps);
+    } else if (use_suffix_spec && !native_mode) {
+        sam_only_active = true;
+        rt.ensure_batch_verify_buffers(1);
     }
     const double t_load = Qwen4MoeRuntime::now_ms() - t0;
 
@@ -743,7 +753,8 @@ int main(int argc, char **argv) {
                     pal.border, pal.rst, pal.think, pal.rst,
                     pal.asst,
                     dflash2_active ? "DFlash2 Q4_0 + SAM-First"
-                                   : (mtp_active ? "MTP blk.40 + SAM-First + FR-Spec" : "Standard B=1"),
+                                   : (mtp_active ? "MTP blk.40 + SAM-First + FR-Spec"
+                                                 : (sam_only_active ? "SAM-Only (No MTP, MoE-Spec)" : "Standard B=1")),
                     pal.rst, rt.moe_top_p, temp);
         if (no_think) std::printf("Think OFF\n");
         else          std::printf("Think limit %d\n", think_budget);
@@ -795,6 +806,8 @@ int main(int argc, char **argv) {
         if (dflash2_active) {
             std::printf("DFlash2 Q4_0=ACTIVE (B=%d, hook=%d, suffix=%s, MoE-Spec=%d)",
                         dflash_verify_b, rt.dflash_hook_mode, use_suffix_spec ? "ON" : "OFF", rt.moe_spec_budget);
+        } else if (sam_only_active) {
+            std::printf("MTP blk.40=OFF | SAM-Only=ACTIVE (B=3..6, min_suf=2, MoE-Spec=%d)", rt.moe_spec_budget);
         } else {
             std::printf("MTP blk.40=%s", mtp_active ? (use_mtp_k2 ? "ACTIVE (Adaptive B=2..6" : "ACTIVE (Lossless B=2..6") : "OFF");
             if (mtp_active) {
@@ -992,7 +1005,7 @@ int main(int argc, char **argv) {
         bool forced_close_active = false;
         std::size_t forced_close_idx = 0;
 
-        if (!mtp_active && !dflash2_active) {
+        if (!mtp_active && !dflash2_active && !sam_only_active) {
             while (gen < max_gen && pos < max_seq - 1 && !g_stop_gen) {
                 if (next_tok == im_end_id || next_tok == gguf.eos_id) break;
                 if (!forced_close_active && eff_think_budget > 0 && in_think &&
@@ -1157,9 +1170,9 @@ int main(int argc, char **argv) {
                         rt.token_history.data(), pos, active_ue_sam_tokens, ue_pool,
                         cross_sam.tokens, sam_seed_tokens, q_tail, qlen, max_ext, suf_out, &match_len);
                     // Exp #6 EVICT: scale suffix draft length by match confidence (3->2, 4->3, 5->4, >=6->5 -> B=6!)
+                    // In SAM-only mode, require >=2 draft tokens (B>=3) to amortize batch verify overhead.
+                    n_suf = qwen4_sam_only_batch_count(n_suf, match_len, sam_only_active);
                     if (n_suf > 0) {
-                        const int evict_cap = (match_len <= 3) ? 2 : (match_len <= 4 ? 3 : (match_len <= 5 ? 4 : 5));
-                        n_suf = std::min(n_suf, evict_cap);
                         sam_bypass = true;
                         // Queue (last_trunk_h, next_tok) at pos-1 for blk.40 catch-up on next non-SAM step!
                         if (mtp_active) push_catchup(pos - 1, rt.last_trunk_h.data(), next_tok);
@@ -1269,7 +1282,7 @@ int main(int argc, char **argv) {
 
                 // If both MTP and Suffix declined to speculate -> fast B=1 step
                 if (B_verify == 1) {
-                    mtp_skipped++;
+                    if (mtp_active) mtp_skipped++;
                     auto st = rt.forward_token(next_tok, pos++, true);
                     double c_ms = 0.0;
                     if (dflash2_active) { rt.dflash2_commit_batch_aux(1, pos - 1, &c_ms); sum_df_ms += c_ms; }
@@ -1352,7 +1365,7 @@ int main(int argc, char **argv) {
                     rt.dflash2_commit_batch_aux(1 + n_acc, pos, &df_commit_ms);
                     sum_df_ms += df_commit_ms;
                     total_dec_wall_ms += df_commit_ms;
-                } else {
+                } else if (mtp_active) {
                     for (int i = 0; i < n_acc; ++i) {
                         push_catchup(pos + i, rt.batch_h_nextn[i].data(), vtoks[i + 1]);
                     }
@@ -1479,6 +1492,8 @@ int main(int argc, char **argv) {
                     } else if (mtp_active && (mtp_tries > 0 || suf_tries > 0)) {
                         std::printf(" · MTP %.0f%%", acc_pct);
                         if (suf_tries > 0) std::printf(" · suf %d/%d", suf_accepts, suf_tries);
+                    } else if (sam_only_active) {
+                        std::printf(" · SAM-Only · suf %d/%d", suf_accepts, suf_tries);
                     }
                     if (rt.user_engram_enabled) {
                         std::printf(" · UE[%s] %d/%d (%.2f ms/t)",
@@ -1513,6 +1528,13 @@ int main(int argc, char **argv) {
                         tok_s, best_s,
                         gen, pref_ms, (pref_ms > 0.0 ? 1000.0 * n_in / pref_ms : 0.0),
                         avg_acc, df_accepts, df_tries, ms_blk, suf_accepts, suf_tries,
+                        sum_dense * inv_t, sum_hc * inv_t, sum_ple * inv_t, sum_moe * inv_t, sum_io * inv_t, sum_lm * inv_t,
+                        k_eff, hit_pct, pos, max_seq, rss_mib);
+        } else if (sam_only_active) {
+            std::printf("\n[%.2f tok/s | BEST %.2f | %d tok | prefill %.0f ms (%.1f tok/s) | sam-only suf %d/%d (0.0 ms/t) | dense %.1f + hc %.1f + ple %.1f + moe %.1f + io %.1f + lm %.1f ms/t | k_eff %.2f/8 | hot-hit %.1f%% | ctx %d/%d | VmRSS %.0f MiB]\n",
+                        tok_s, best_s,
+                        gen, pref_ms, (pref_ms > 0.0 ? 1000.0 * n_in / pref_ms : 0.0),
+                        suf_accepts, suf_tries,
                         sum_dense * inv_t, sum_hc * inv_t, sum_ple * inv_t, sum_moe * inv_t, sum_io * inv_t, sum_lm * inv_t,
                         k_eff, hit_pct, pos, max_seq, rss_mib);
         } else if (mtp_active && (mtp_tries > 0 || mtp_skipped > 0 || suf_tries > 0)) {

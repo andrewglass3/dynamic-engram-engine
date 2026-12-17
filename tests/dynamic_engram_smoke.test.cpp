@@ -770,6 +770,28 @@ int main() {
         std::printf("[20/20] Compact model code query matching (\"stiga 3256p\" -> \"ST 3256 P\") OK\n");
     }
 
+    // 21. SAM-only batch count gating (EVICT cap + min_suf=2 in SAM-only mode without MTP blk.40)
+    {
+        assert(qwen4_sam_only_batch_count(0, 5, true) == 0);
+        assert(qwen4_sam_only_batch_count(1, 3, true) == 0);   // 1-token guess skipped in SAM-only
+        assert(qwen4_sam_only_batch_count(1, 3, false) == 1);  // allowed in MTP hybrid mode
+        assert(qwen4_sam_only_batch_count(5, 3, true) == 2);   // match_len 3 -> EVICT cap 2
+        assert(qwen4_sam_only_batch_count(5, 4, true) == 3);   // match_len 4 -> EVICT cap 3
+        assert(qwen4_sam_only_batch_count(5, 5, true) == 4);   // match_len 5 -> EVICT cap 4
+        assert(qwen4_sam_only_batch_count(5, 7, true) == 5);   // match_len >=6 -> EVICT cap 5 (B=6)
+        assert(qwen4_sam_only_batch_count(2, 8, true) == 2);   // bounded by available n_suf
+
+        const std::vector<int32_t> ue_toks = {10, 20, 30, 40, 50, 60, 70};
+        const std::vector<int32_t> empty;
+        const int32_t q_tail[3] = {10, 20, 30};
+        int32_t suf_out[5]{};
+        int mlen = 0, src = 0;
+        const int raw_n = qwen4_multi_source_sam_lookup(nullptr, 0, ue_toks, empty, empty, empty, q_tail, 3, 5, suf_out, &mlen, &src);
+        assert(raw_n == 4 && mlen == 3 && src == 2 && suf_out[0] == 40 && suf_out[1] == 50);
+        assert(qwen4_sam_only_batch_count(raw_n, mlen, true) == 2);
+        std::printf("[21/21] SAM-only EVICT gating & multi-source lookup OK\n");
+    }
+
     std::filesystem::remove(delta_path, ec);
     std::filesystem::remove_all(lib_dir, ec);
     std::printf("ALL SMOKE TESTS PASSED!\n");
