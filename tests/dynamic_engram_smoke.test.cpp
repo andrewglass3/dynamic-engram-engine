@@ -226,7 +226,7 @@ int main() {
     assert(inj1.num_chunks >= 1 && inj1.num_chunks <= 3);
     assert(inj1.total_tokens <= 1024);
     assert(inj1.window_tokens == 280); // Not silently truncated to 256 by old 512t ceiling!
-    assert(inj1.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]") != std::string::npos);
+    assert(inj1.formatted_block.find("[USER-ENGRAM MEMORY]") != std::string::npos);
     assert(inj1.formatted_block.find("F7RTC") != std::string::npos);
     assert(inj1.formatted_block.find("SAE 5W-30") != std::string::npos);
 
@@ -327,8 +327,8 @@ int main() {
         "Pompa-X500        Cisnienie-24.5   MPa\n"
         "Uszczelka-V88     Moment-62        Nm\n";
     const std::string pre_v2 = structure_aware_preprocess_document(raw_pdf, true);
-    assert(pre_v2.find("[Str. 1]") != std::string::npos);
-    assert(pre_v2.find("[Str. 3]") != std::string::npos);
+    assert(pre_v2.find("[Page 1]") != std::string::npos);
+    assert(pre_v2.find("[Page 3]") != std::string::npos);
     assert(pre_v2.find("Pompa-X500 | Cisnienie-24.5 | MPa") != std::string::npos);
 
     const std::vector<int32_t> v2_toks = tok.encode(pre_v2);
@@ -342,9 +342,9 @@ int main() {
 
     const auto r_v2 = lib.route_query("Jakie cisnienie ma Pompa-X500 i uszczelka V88?", {}, dec, 3, 160, 1024, 4.5, 160);
     assert(r_v2.doc_idx >= 0 && lib.entries()[static_cast<std::size_t>(r_v2.doc_idx)].name == "pdf_v2");
-    assert(r_v2.inj.formatted_block.find("[Źródło: pdf_v2 | Str. 3]") != std::string::npos);
+    assert(r_v2.inj.formatted_block.find("[Source: pdf_v2 | Page 3]") != std::string::npos);
     assert(r_v2.inj.formatted_block.find("Pompa-X500 | Cisnienie-24.5 | MPa") != std::string::npos);
-    std::printf("[8/9] Stage 3 (--ingest v2: [Str. N] + intact table rows) OK: found [Źródło: pdf_v2 | Str. 3]\n");
+    std::printf("[8/9] Stage 3 (--ingest v2: [Page N] + intact table rows) OK: found [Source: pdf_v2 | Page 3]\n");
 
     // 9) Stage 4: Live Session Append (/remember) -> immediate availability + persistence after restart + flat RAM
     const std::string notes_path = lib_dir + "/session_notes.engram_delta";
@@ -378,10 +378,10 @@ int main() {
         "Jaki jest moment dokrecania swiecy i luz zaworowy w ST 3256 P?", {}, dec, 3, 280, 1024, 4.5, 280);
     assert(r_fuse.doc_idx >= 0);
     assert(r_fuse.inj.num_chunks >= 2 && r_fuse.inj.num_chunks <= 3);
-    assert(r_fuse.inj.formatted_block.find("[Źródło: session_notes]") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("[Source: session_notes]") != std::string::npos);
     assert(r_fuse.inj.formatted_block.find("20 Nm") != std::string::npos);
     assert(r_fuse.inj.formatted_block.find("0.15 mm") != std::string::npos);
-    assert(r_fuse.inj.formatted_block.find("[Źródło: stiga_3256p]") != std::string::npos);
+    assert(r_fuse.inj.formatted_block.find("[Source: stiga_3256p]") != std::string::npos);
     assert(r_fuse.inj.formatted_block.find("F7RTC") != std::string::npos);
     // Unrelated C++ query still injects 0 chunks even with session_notes active
     const auto r_cpp_after = lib_restarted.route_query(q_cpp, {}, dec, 3, 280, 1024, 4.5, 280);
@@ -758,10 +758,10 @@ int main() {
         assert(r_top2.doc_idx >= 0 && r_top2.inj.num_chunks == 2 && r_top2.inj.chunks.size() == 2);
         assert(r_top2.inj.chunks[0].start_tok == 0 && r_top2.inj.chunks[1].start_tok == 120);
         assert(r_top2.inj.top_score >= 0.70);
-        assert(r_top2.inj.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]") == 0);
-        assert(r_top2.inj.formatted_block.find("\n---\n[DOKUMENT: stiga_3256p]\n") != std::string::npos);
+        assert(r_top2.inj.formatted_block.find("[USER-ENGRAM MEMORY]") == 0);
+        assert(r_top2.inj.formatted_block.find("\n---\n[DOCUMENT: stiga_3256p]\n") != std::string::npos);
         // Ensure outer USER-ENGRAM header appears only once (no per-chunk repetition)
-        assert(r_top2.inj.formatted_block.find("[PAMIĘĆ DOKUMENTU USER-ENGRAM]", 5) == std::string::npos);
+        assert(r_top2.inj.formatted_block.find("[USER-ENGRAM MEMORY]", 5) == std::string::npos);
         std::printf("[19/19] v0.9 Multi-Chunk Stitching (Top-2 non-overlapping MoE routing + clean boundaries) OK\n");
 
         // Compact alphanumeric model code without space ("3256p" -> "3256") must match spaced "ST 3256 P"

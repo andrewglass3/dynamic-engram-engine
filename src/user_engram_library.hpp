@@ -225,8 +225,8 @@ public:
         // Give user `session_notes` a 1.4x priority boost AND fuse 1 chunk from `session_notes`
         // with up to (max_chunks - 1) chunks from the best main manual whenever BOTH match!
         auto strip_outer_tags = [](const std::string &blk) -> std::string {
-            const std::string open_t = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
-            const std::string close_t = "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+            const std::string open_t = "[USER-ENGRAM MEMORY]\n";
+            const std::string close_t = "\n[/USER-ENGRAM MEMORY]";
             std::size_t a = (blk.rfind(open_t, 0) == 0) ? open_t.size() : 0;
             std::size_t b = blk.size();
             if (b >= close_t.size() && blk.compare(b - close_t.size(), close_t.size(), close_t) == 0) {
@@ -279,11 +279,11 @@ public:
             const bool notes_wins_io = (notes_res.top_score * 1.40 >= best_main_score);
             out.doc_idx = notes_wins_io ? notes_idx : best_main_idx;
             if (max_chunks > 0) {
-                out.inj.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" +
+                out.inj.formatted_block = "[USER-ENGRAM MEMORY]\n" +
                                           strip_outer_tags(notes_res.formatted_block) +
                                           "\n---\n" +
                                           strip_outer_tags(trimmed_main.formatted_block) +
-                                          "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+                                          "\n[/USER-ENGRAM MEMORY]";
                 out.inj.chunks = notes_res.chunks;
                 out.inj.chunks.insert(out.inj.chunks.end(), trimmed_main.chunks.begin(), trimmed_main.chunks.end());
                 out.inj.num_chunks = notes_res.num_chunks + trimmed_main.num_chunks;
@@ -388,7 +388,7 @@ public:
         }
 
         out.inj.top_score = static_cast<double>(cands[0].score);
-        out.inj.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        out.inj.formatted_block = "[USER-ENGRAM MEMORY]\n";
         for (const auto &p : picked) {
             const auto &doc = entries_[static_cast<std::size_t>(p.doc_idx)];
             const auto &rec = doc.moe_fp.records[static_cast<std::size_t>(p.rec_idx)];
@@ -397,10 +397,10 @@ public:
             if (out.inj.window_tokens == 0) out.inj.window_tokens = one.window_tokens;
             for (const auto &ch : one.chunks) {
                 out.inj.chunks.push_back(ch);
-                out.inj.formatted_block += "\n---\n[DOKUMENT: " + ch.doc_name + "]\n" + ch.text + "\n";
+                out.inj.formatted_block += "\n---\n[DOCUMENT: " + ch.doc_name + "]\n" + ch.text + "\n";
             }
         }
-        out.inj.formatted_block += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        out.inj.formatted_block += "\n[/USER-ENGRAM MEMORY]\n";
         out.inj.num_chunks = static_cast<int>(out.inj.chunks.size());
         return out;
     }

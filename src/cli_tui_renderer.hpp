@@ -86,7 +86,7 @@ public:
         if (think_view != 1) return;
 
         if (!started_) {
-            std::printf("%s  ╭─ %s💭 Myślenie%s\n", p_.border, p_.think, p_.rst);
+            std::printf("%s  ╭─ %s💭 Thinking%s\n", p_.border, p_.think, p_.rst);
             started_ = true;
             at_bol_ = true;
         }

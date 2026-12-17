@@ -51,7 +51,7 @@ inline std::string structure_aware_preprocess_document(const std::string &raw, b
 
     auto emit_page_marker = [&]() {
         if (has_pages && !page_marker_emitted) {
-            out += "[Str. " + std::to_string(page_num) + "]\n";
+            out += "[Page " + std::to_string(page_num) + "]\n";
             page_marker_emitted = true;
         }
     };

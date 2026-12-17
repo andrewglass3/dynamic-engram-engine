@@ -560,7 +560,7 @@ int main(int argc, char **argv) {
                 // avoids pos=0 attention-sink distortion and matches Exp #11D Fast Path layout identically.
                 std::string chat_pre;
                 if (!system_prompt.empty()) chat_pre += "<|im_start|>system\n" + system_prompt + "<|im_end|>\n";
-                chat_pre += "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+                chat_pre += "[USER-ENGRAM MEMORY]\n";
                 const auto pre_toks = gguf.encode(chat_pre);
                 const int pre_len = static_cast<int>(pre_toks.size());
                 rt.reset_state();
@@ -576,9 +576,9 @@ int main(int argc, char **argv) {
                 std::vector<float> pre_ple_conv(rt.ple_conv_state.data(), rt.ple_conv_state.data() + rt.ple_conv_state.size());
                 for (int off = 0; off < n_tot; off += win) {
                     const int len = std::min(win, n_tot - off);
-                    std::string body = "[Źródło: " + doc_stem + "]\n";
+                    std::string body = "[Source: " + doc_stem + "]\n";
                     for (int j = 0; j < len; ++j) body += gguf.decode_token(doc_toks[static_cast<std::size_t>(off + j)]);
-                    const std::string wrapped = "\n---\n[DOKUMENT: " + doc_stem + "]\n" + body + "\n";
+                    const std::string wrapped = "\n---\n[DOCUMENT: " + doc_stem + "]\n" + body + "\n";
                     const auto ctoks = gguf.encode(wrapped);
                     if (ctoks.empty() || pre_len + static_cast<int>(ctoks.size()) > Qwen4MoeRuntime::QSA_TOP_K) continue;
                     std::memcpy(rt.dn_state.data(), rt.dn_state_snap[0].data(), rt.dn_state.byte_size());
@@ -728,29 +728,29 @@ int main(int argc, char **argv) {
         std::printf("\033]0;Qwen4-57B Studio — Intel N100\007");
         std::printf("\n%s╭─ %sQwen4-35B-A3B%s %s(57B + 20.5B Engram)%s %s─────────────────────────────────────────╮%s\n",
                     pal.border, pal.hdr, pal.rst, pal.accent, pal.rst, pal.border, pal.rst);
-        std::printf("%s│%s  %sSilnik%s  Intel N100 • %dT • %s • %s\n",
+        std::printf("%s│%s  %sEngine%s  Intel N100 • %dT • %s • %s\n",
                     pal.border, pal.rst, pal.think, pal.rst, threads,
                     (use_batch_prefill && rt.igpu_prefill.ready) ? "iGPU Vulkan B=256" : "CPU B=4",
                     (!native_mode && rt.cold_io && rt.cold_io->using_io_uring) ? "io_uring O_DIRECT" : "pread");
-        std::printf("%s│%s  %sPamięć%s  Start %s%.1f s%s • RAM %s%.2f GiB%s • Kontekst %s%dK%s (INT8 KV)",
+        std::printf("%s│%s  %sMemory%s  Start %s%.1f s%s • RAM %s%.2f GiB%s • Context %s%dK%s (INT8 KV)",
                     pal.border, pal.rst, pal.think, pal.rst,
                     pal.ok, t_load / 1e3, pal.rst,
                     pal.hdr, rss_gib, pal.rst,
                     pal.accent, max_seq / 1024, pal.rst);
         if (tc0 > 0.0) std::printf(" • CPU %.0f°C", tc0);
         std::printf("\n");
-        std::printf("%s│%s  %sTryb%s    %s%s%s • MoE Top-P %.2f • Temp %.2f • ",
+        std::printf("%s│%s  %sMode%s    %s%s%s • MoE Top-P %.2f • Temp %.2f • ",
                     pal.border, pal.rst, pal.think, pal.rst,
                     pal.asst,
                     dflash2_active ? "DFlash2 Q4_0 + SAM-First"
                                    : (mtp_active ? "MTP blk.40 + SAM-First + FR-Spec" : "Standard B=1"),
                     pal.rst, rt.moe_top_p, temp);
         if (no_think) std::printf("Think OFF\n");
-        else          std::printf("Limit <think> %d\n", think_budget);
+        else          std::printf("Think limit %d\n", think_budget);
         if (!ue_lib.empty()) {
             const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
                              : (ue_lib.mode == UserEngramLibMode::PINNED ? "PINNED" : "OFF");
-            std::printf("%s│%s  %sU-Engram%s %zu dok. (%s, aktywny: %s, gate<=%.2f, %s)\n",
+            std::printf("%s│%s  %sU-Engram%s %zu doc(s) (%s, active: %s, gate<=%.2f, %s)\n",
                         pal.border, pal.rst, pal.think, pal.rst,
                         ue_lib.entries().size(), mstr, ue_lib.active_name().c_str(),
                         user_engram_gate,
@@ -866,7 +866,7 @@ int main(int argc, char **argv) {
                         const double pct = 100.0 * static_cast<double>(done) / std::max(1, total);
                         const double tps = 1000.0 * static_cast<double>(done) / std::max(elapsed_ms, 1.0);
                         const std::string bar = n100_tui::make_bar(pct, 16);
-                        std::fprintf(stderr, "\r\033[38;2;96;165;250m  Przetwarzam [%s]\033[0m \033[38;2;125;133;144m%d/%d tok • %.1f tok/s\033[0m",
+                        std::fprintf(stderr, "\r\033[38;2;96;165;250m  Processing [%s]\033[0m \033[38;2;125;133;144m%d/%d tok • %.1f tok/s\033[0m",
                                      bar.c_str(), done, total, tps);
                     }
                     std::fflush(stderr);
@@ -1689,7 +1689,7 @@ int main(int argc, char **argv) {
         for (const auto &c : last_ue_inj.chunks) {
             ChunkPrep cp;
             // Exp #11D clean boundaries: single outer USER-ENGRAM header + crisp per-chunk `---/[DOKUMENT:]` boundary
-            const std::string wrapped = "\n---\n[DOKUMENT: " + c.doc_name + "]\n" + c.text + "\n";
+            const std::string wrapped = "\n---\n[DOCUMENT: " + c.doc_name + "]\n" + c.text + "\n";
             cp.doc_path  = resolve_doc_delta_path(c.doc_name);
             cp.qpath     = qsa_kv_companion_path(cp.doc_path);
             cp.key       = qsa_kv_hash_key(wrapped);
@@ -1729,7 +1729,7 @@ int main(int argc, char **argv) {
             last_qsa_splice_ms   = Qwen4MoeRuntime::now_ms() - ts0;
             last_qsa_splice_hits = n_all;
             // Zero-Prefill for DOC chunks: close the memory block and prefill ONLY the user's question (matches Exp #11D)!
-            encode_plain("\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + pre_before_ue);
+            encode_plain("\n[/USER-ENGRAM MEMORY]\n" + pre_before_ue);
             return;
         }
 
@@ -1746,7 +1746,7 @@ int main(int argc, char **argv) {
         };
         auto pending = std::make_shared<std::vector<PendingSave>>();
 
-        auto t_pre  = gguf.encode(pre_before_ue + "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n");
+        auto t_pre  = gguf.encode(pre_before_ue + "[USER-ENGRAM MEMORY]\n");
         out_toks.insert(out_toks.end(), t_pre.begin(), t_pre.end());
         for (int idx = n_all - 1; idx >= 0; --idx) {
             const auto &cp = preps[static_cast<std::size_t>(idx)];
@@ -1757,7 +1757,7 @@ int main(int argc, char **argv) {
                 pending->push_back(PendingSave{cp.doc_path, cp.qpath, cp.key, abs_start, len, cp.start_tok, cp.end_tok});
             }
         }
-        auto t_nl   = gguf.encode("\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]\n");
+        auto t_nl   = gguf.encode("\n[/USER-ENGRAM MEMORY]\n");
         auto t_usr  = gguf.encode(user_text);
         auto t_post = gguf.encode(post_user);
         out_toks.insert(out_toks.end(), t_nl.begin(), t_nl.end());
@@ -2077,11 +2077,11 @@ int main(int argc, char **argv) {
                 pal.border, pal.rst);
         };
         if (use_ansi) {
-            std::printf("%s  Wpisz pytanie, wklej blok (%sCtrl+Shift+V%s) lub wpisz %s/help%s • %s/ingest%s • %s/notes%s • %s/engrams%s • %sCtrl+C%s przerywa\n",
+            std::printf("%s  Ask a question, paste a block (%sCtrl+Shift+V%s) or type %s/help%s • %s/ingest%s • %s/notes%s • %s/engrams%s • %sCtrl+C%s interrupts\n",
                         pal.think, pal.hdr, pal.think, pal.user, pal.think, pal.user, pal.think,
                         pal.user, pal.think, pal.user, pal.think, pal.warn, pal.rst);
         } else {
-            std::printf("\nQwen4-35B-A3B (57B z Engram) gotowy! Wpisz pytanie lub /help.\n");
+            std::printf("\nQwen4-35B-A3B (57B w/ Engram) ready! Type a question or /help.\n");
         }
 
         // Enable terminal bracketed paste (\033[?2004h) on interactive TTYs with RAII cleanup!
@@ -2166,7 +2166,7 @@ int main(int argc, char **argv) {
                 } else {
                     const char *mstr = (ue_lib.mode == UserEngramLibMode::AUTO) ? "AUTO"
                                      : (ue_lib.mode == UserEngramLibMode::PINNED ? "PINNED" : "OFF");
-                    std::printf("%s  Biblioteka User-Engram (%s, %zu plików):%s\n",
+                    std::printf("%s  User-Engram library (%s, %zu file(s)):%s\n",
                                 pal.hdr, mstr, ue_lib.entries().size(), pal.rst);
                     for (std::size_t i = 0; i < ue_lib.entries().size(); ++i) {
                         const auto &e = ue_lib.entries()[i];

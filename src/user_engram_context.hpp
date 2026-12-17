@@ -416,7 +416,7 @@ public:
         }
         if (chosen_ranges.empty()) return res;
 
-        // Helper: find nearest `[Str. N]` page marker at or before `anchor_pos` (within 1500 tokens)
+        // Helper: find nearest `[Page N]` (or legacy `[Str. N]`) page marker at or before `anchor_pos`
         auto find_page_tag = [&](int anchor_pos) -> std::string {
             const int scan_lo = std::max(0, anchor_pos - 1500);
             std::string tail;
@@ -424,17 +424,18 @@ public:
             for (int p = scan_lo; p < std::min(n_toks, anchor_pos + 32); ++p) {
                 tail += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
             }
-            const std::size_t k = tail.rfind("[Str. ");
+            std::size_t k = tail.rfind("[Page ");
+            if (k == std::string::npos) k = tail.rfind("[Str. ");
             if (k == std::string::npos) return "";
             const std::size_t cl = tail.find(']', k);
             if (cl == std::string::npos || cl - k > 16) return "";
-            return tail.substr(k + 1, cl - k - 1); // e.g. "Str. 14"
+            return tail.substr(k + 1, cl - k - 1); // e.g. "Page 14"
         };
 
         // Decode selected ranges in document order into a clean context block with optional source/page tag
         std::sort(chosen_ranges.begin(), chosen_ranges.end(),
                   [](const ChosenWin &a, const ChosenWin &b) { return a.start < b.start; });
-        std::string out = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n";
+        std::string out = "[USER-ENGRAM MEMORY]\n";
         int tot_toks = 0;
         for (std::size_t ci = 0; ci < chosen_ranges.size(); ++ci) {
             if (ci > 0) out += "\n---\n";
@@ -443,7 +444,7 @@ public:
             const std::string pg = find_page_tag(chosen_ranges[ci].anchor);
             std::string chunk_body;
             if (!doc_label.empty() || !pg.empty()) {
-                chunk_body += "[Źródło: ";
+                chunk_body += "[Source: ";
                 if (!doc_label.empty()) chunk_body += doc_label;
                 if (!doc_label.empty() && !pg.empty()) chunk_body += " | ";
                 if (!pg.empty()) chunk_body += pg;
@@ -456,7 +457,7 @@ public:
             out += chunk_body;
             res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body), s, e});
         }
-        out += "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+        out += "\n[/USER-ENGRAM MEMORY]";
 
         res.formatted_block = std::move(out);
         res.num_chunks = static_cast<int>(chosen_ranges.size());
@@ -480,10 +481,10 @@ public:
         if (e <= s) return res;
 
         std::string chunk_body;
-        if (!doc_label.empty()) chunk_body += "[Źródło: " + doc_label + "]\n";
+        if (!doc_label.empty()) chunk_body += "[Source: " + doc_label + "]\n";
         for (int p = s; p < e; ++p) chunk_body += decode_fn(sam_tokens_[static_cast<std::size_t>(p)]);
 
-        res.formatted_block = "[PAMIĘĆ DOKUMENTU USER-ENGRAM]\n" + chunk_body + "\n[/PAMIĘĆ DOKUMENTU USER-ENGRAM]";
+        res.formatted_block = "[USER-ENGRAM MEMORY]\n" + chunk_body + "\n[/USER-ENGRAM MEMORY]";
         res.chunks.push_back(UserEngramChunkSlice{doc_label, std::move(chunk_body), s, e});
         res.num_chunks = 1;
         res.total_tokens = e - s;
