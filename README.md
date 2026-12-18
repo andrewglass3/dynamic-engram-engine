@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.png" alt="dynamic-engram-engine — Offline C++20 MoE + Engram Engine for Intel N100" width="100%" />
+</p>
+
 # dynamic-engram-engine
 
 Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge base for low-TDP edge CPUs — developed and benchmarked on a **GMKtec NucBox G3** (**Intel N100**, 4 Gracemont cores, 1× DDR4-3200 16 GB RAM, Intel UHD Xe-LP iGPU, NVMe, **0 MiB process swap**).
@@ -13,6 +17,30 @@ It executes **Qwen4-35B-A3B (57B total with 20.5B static Engram)** entirely offl
 - **160-byte MoE Router Fingerprints (`.moe_fp`):** Zero-model semantic & cross-lingual fallback routing built from `L12..L31` Top-8 router histograms with optional mean-centering (`bg_mean`).
 - **SAM-First Speculation (`--sam-only`):** Cross-session and document-seeded suffix automaton verification (`B=3..6`), skipping the ~528 MiB MTP `blk.40` drafter when desired.
 - **Surprise Gate:** Passive auto-learning of high-NLL declarative facts with imperative-task and secret/PII prefiltering.
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    U["User Prompt / CLI"] --> SG["Surprise Gate\n(prefilter + NLL)"]
+    U --> RT["MoE Router\n(exact K=8)"]
+    U --> UE["User-Engram Router\n(IDF + 160 B .moe_fp fallback)"]
+
+    UE -->|"0-prefill splice\n[#2][#1][Q]"| QSA["10L QSA\n(INT8 KV cache)"]
+    UE -->|"L1 PLE blend\n(gate <= 0.30)"| EN["Static 20.5B Engram\n+ .engram_delta (NVMe)"]
+
+    RT -->|"hot (152/256)"| RAM["Pinned Hot Experts\n(RAM, 0 MiB swap)"]
+    RT -->|"cold"| NVME["Cold Experts\n(NVMe io_uring / pread)"]
+
+    EN --> DN["30L Gated DeltaNet\n(FP16 state)"]
+    DN --> QSA
+    RAM --> QSA
+    NVME --> QSA
+
+    QSA --> LM["1-bit FWHT lm_head Sieve\n(Top-1024 exact Q8_0)"]
+    LM --> SAM["SAM-First Speculation\n(--sam-only, B=3..6)"]
+    SAM --> OUT["Streaming Output"]
+```
 
 ## Key Measured Results (Intel N100)
 
@@ -88,6 +116,7 @@ export MODEL_DIR=/path/to/Qwen4-35B-A3B
 - `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
 - `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
 - `ui/` — Launch scripts (`chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
+- `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview).
 - `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
 
 ## Known Limitations
