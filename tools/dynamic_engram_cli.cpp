@@ -3,6 +3,7 @@
 #include "qwen4_cross_session_sam.hpp"
 #include "qwen4_hot_profile.hpp"
 #include "qwen4_moe_runtime.hpp"
+#include "qwen4_openai_server.hpp"
 #include "qwen4_sam_seed.hpp"
 #include "qwen4_session_state.hpp"
 #include "user_engram_context.hpp"
@@ -25,13 +26,21 @@
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 
 using namespace n100;
 
 static volatile sig_atomic_t g_stop_gen = 0;
 static volatile sig_atomic_t g_in_gen = 0;
 static volatile sig_atomic_t g_bpaste_on = 0;
+static volatile sig_atomic_t g_stop_server = 0;
 static void handle_sigusr1(int) noexcept { g_stop_gen = 1; }
+static void handle_sigint_serve(int) noexcept {
+    g_stop_gen = 1;
+    g_stop_server = 1;
+}
 static void handle_sigint_chat(int) noexcept {
     if (g_in_gen) {
         g_stop_gen = 1;
@@ -108,6 +117,31 @@ static std::string unescape_msg_line(const std::string &s) {
         }
     }
     return out;
+}
+
+static std::string read_cpu_brand() {
+#if defined(__APPLE__)
+    char buf[128]{};
+    std::size_t len = sizeof(buf);
+    if (::sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0 && buf[0] != '\0') {
+        return std::string(buf);
+    }
+    return "Apple Silicon";
+#else
+    std::ifstream f("/proc/cpuinfo");
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.rfind("model name", 0) == 0) {
+            const std::size_t col = line.find(':');
+            if (col != std::string::npos) {
+                std::string s = line.substr(col + 1);
+                while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.erase(s.begin());
+                if (!s.empty()) return s;
+            }
+        }
+    }
+    return "x86_64 CPU";
+#endif
 }
 
 static double read_vmrss_mib() {
@@ -228,7 +262,7 @@ static bool load_document_text_file(const std::string &path, std::string &out,
 }
 
 int main(int argc, char **argv) {
-    if (argc < 2) {
+    if (argc < 2 || std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0) {
         std::fprintf(stderr,
             "Usage: %s <qwen4-core-00001.gguf> [options]\n"
             "  --engram <path>       Path to Qwen4 Engram GGUF (Q8_0/IQ4_NL, 0 B RAM via io_uring!)\n"
@@ -237,6 +271,10 @@ int main(int argc, char **argv) {
             "  --native              Run native GGUF mmap (no cache)\n"
             "  --chat                Interactive multi-turn chat\n"
             "  --json-chat           Machine-readable NDJSON streaming chat (for local Web GUI)\n"
+            "  --serve               Start OpenAI-compatible HTTP API server (for VS Code extensions)\n"
+            "  --host <addr>         Bind address for --serve (default: 127.0.0.1)\n"
+            "  --port <N>            Port for --serve (default: 8080)\n"
+            "  --model-name <id>     Model ID advertised by /v1/models (default: qwen4-35b-a3b)\n"
             "  --prompt <text>       Single prompt generation\n"
             "  --prompt-file <path>  Load prompt text from a UTF-8 file (for long-context tests)\n"
             "  --system <text>       Custom system prompt\n"
@@ -316,7 +354,10 @@ int main(int argc, char **argv) {
     std::string cache_path = model_path + ".hybrid25.n100cache";
     std::string prompt;
     std::string system_prompt = "You are a helpful, concise assistant. Always reply in the same language as the user.";
-    bool build_cache = false, native_mode = false, chat_mode = false, json_chat = false, no_think = false;
+    bool build_cache = false, native_mode = false, chat_mode = false, json_chat = false, serve_mode = false, no_think = false;
+    std::string serve_host = "127.0.0.1";
+    int serve_port = 8080;
+    std::string serve_model_name = "qwen4-35b-a3b";
     bool use_mtp = true, use_mtp_k2 = true, use_batch_prefill = true, use_igpu = true, use_igpu_decode = false;
     bool use_q4_hc = true, probe_teal = false, profile_dense = false, use_suffix_spec = true, use_fr_spec_draft = true;
     bool engram_prune = false;
@@ -327,7 +368,7 @@ int main(int argc, char **argv) {
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
-    float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
+    float temp = 0.0f, top_p = 0.95f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -337,6 +378,10 @@ int main(int argc, char **argv) {
         else if (a == "--native")                         native_mode = true;
         else if (a == "--chat")                           chat_mode = true;
         else if (a == "--json-chat")                      { json_chat = true; chat_mode = true; }
+        else if (a == "--serve")                          serve_mode = true;
+        else if (a == "--host" && i + 1 < argc)           serve_host = argv[++i];
+        else if (a == "--port" && i + 1 < argc)           serve_port = std::clamp(std::atoi(argv[++i]), 1, 65535);
+        else if (a == "--model-name" && i + 1 < argc)     serve_model_name = argv[++i];
         else if (a == "--no-think")                       no_think = true;
         else if (a == "--think-budget" && i + 1 < argc)   { think_budget = std::atoi(argv[++i]); think_budget_set = true; }
         else if (a == "--ue-think-budget" && i + 1 < argc) { ue_think_budget = std::clamp(std::atoi(argv[++i]), 0, 4096); }
@@ -743,11 +788,12 @@ int main(int argc, char **argv) {
     } else if (chat_mode && use_ansi) {
         const double rss_gib = read_vmrss_mib() / 1024.0;
         const double tc0 = read_cpu_temp_c();
-        std::printf("\033]0;Qwen4-57B Studio — Intel N100\007");
+        const std::string cpu_brand = read_cpu_brand();
+        std::printf("\033]0;Qwen4-57B Studio — %s\007", cpu_brand.c_str());
         std::printf("\n%s╭─ %sQwen4-35B-A3B%s %s(57B + 20.5B Engram)%s %s─────────────────────────────────────────╮%s\n",
                     pal.border, pal.hdr, pal.rst, pal.accent, pal.rst, pal.border, pal.rst);
-        std::printf("%s│%s  %sEngine%s  Intel N100 • %dT • %s • %s\n",
-                    pal.border, pal.rst, pal.think, pal.rst, threads,
+        std::printf("%s│%s  %sEngine%s  %s • %dT • %s • %s\n",
+                    pal.border, pal.rst, pal.think, pal.rst, cpu_brand.c_str(), threads,
                     (use_batch_prefill && rt.igpu_prefill.ready) ? "iGPU Vulkan B=256" : "CPU B=4",
                     (!native_mode && rt.cold_io && rt.cold_io->using_io_uring) ? "io_uring O_DIRECT" : "pread");
         std::printf("%s│%s  %sMemory%s  Start %s%.1f s%s • RAM %s%.2f GiB%s • Context %s%dK%s (INT8 KV)",
@@ -779,8 +825,10 @@ int main(int argc, char **argv) {
                     pal.border, pal.rst);
         std::fflush(stdout);
     } else {
+        const std::string cpu_brand = read_cpu_brand();
         std::printf("====================================================================================================\n");
-        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON INTEL N100 | Mode: %s\n",
+        std::printf("QWEN4-35B-A3B (57B Total w/ Engram) ON %s | Mode: %s\n",
+                    cpu_brand.c_str(),
                     native_mode ? "NATIVE GGUF"
                                 : (rt.cache.hdr.version >= 2 ? "SSD CACHE v2 TIERED (6L A2-8L edges + 34L HYBRID_25B, SQ a=0.80)"
                                                              : "SSD CACHE v1 HYBRID_25B (SmoothQuant a=0.80 + FWHT-256)"));
@@ -850,11 +898,22 @@ int main(int argc, char **argv) {
         std::signal(SIGINT, handle_sigint_chat);
     }
 
+    struct ServerHooks {
+        std::function<bool(const std::string &)> on_piece;
+        bool strip_think = false;
+        int prompt_tokens = 0;
+        int gen_tokens = 0;
+        double prefill_ms = 0.0;
+        double tok_s = 0.0;
+        bool hit_length = false;
+    };
+
     auto run_turn = [&](const std::vector<int32_t> &in_toks, int &pos, bool stream_out,
                         PrefillSurpriseSlice *surprise_slice = nullptr,
                         const std::function<void()> &on_after_prefill = nullptr,
                         bool prefill_already_done = false,
-                        double prefill_done_ms = 0.0) {
+                        double prefill_done_ms = 0.0,
+                        ServerHooks *srv_hooks = nullptr) {
         g_stop_gen = 0;
         g_in_gen = 1;
         last_answer_text.clear();
@@ -862,7 +921,7 @@ int main(int argc, char **argv) {
         const int n_in = prefill_already_done
             ? static_cast<int>(in_toks.size())
             : std::min<int>(static_cast<int>(in_toks.size()), std::max(0, max_seq - 1 - pos));
-        const bool show_pref_prog = (!prefill_already_done && n_in >= (chat_mode && use_ansi ? 48 : 256));
+        const bool show_pref_prog = (!srv_hooks && !prefill_already_done && n_in >= (chat_mode && use_ansi ? 48 : 256));
         const bool has_ue_ctx = (last_ue_inj.num_chunks > 0);
         if (!prefill_already_done && use_batch_prefill && !native_mode) {
             if (show_pref_prog && chat_mode && use_ansi && !json_chat) {
@@ -948,6 +1007,14 @@ int main(int argc, char **argv) {
             assistant_history.push_back(tok);
             if (assistant_history.size() > PENALTY_WINDOW) assistant_history.erase(assistant_history.begin());
 
+            if (srv_hooks) {
+                if (!(srv_hooks->strip_think && (piece == "<think>" || piece == "</think>"))) {
+                    if (srv_hooks->on_piece && !srv_hooks->on_piece(piece)) {
+                        g_stop_gen = 1;
+                    }
+                }
+                return;
+            }
             if (json_chat) {
                 if (!(no_think && (piece == "<think>" || piece == "</think>"))) {
                     std::printf("{\"type\":\"tok\",\"text\":\"%s\"}\n", json_escape(piece).c_str());
@@ -994,7 +1061,7 @@ int main(int argc, char **argv) {
             last_answer_text += piece;
         };
 
-        int32_t next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, 0.95f, repeat_penalty, presence_penalty, assistant_history, rng);
+        int32_t next_tok = sample_token(rt.logits.data(), rt.vocab_size, temp, 20, top_p, repeat_penalty, presence_penalty, assistant_history, rng);
         int gen = 0;
         const int eff_think_budget = (last_ue_inj.num_chunks > 0 && ue_think_budget > 0)
                                          ? (think_budget > 0 ? std::min(think_budget, ue_think_budget) : ue_think_budget)
@@ -1427,7 +1494,13 @@ int main(int argc, char **argv) {
         const double tok_s = (mean_ms > 0.0 ? 1000.0 / mean_ms : 0.0);
         const double best_s = (best_ms > 0.0 ? 1000.0 / best_ms : 0.0);
         const double rss_mib = read_vmrss_mib();
-        if (json_chat) {
+        if (srv_hooks) {
+            srv_hooks->prompt_tokens = n_in;
+            srv_hooks->gen_tokens = gen;
+            srv_hooks->prefill_ms = pref_ms;
+            srv_hooks->tok_s = tok_s;
+            srv_hooks->hit_length = (gen >= max_gen);
+        } else if (json_chat) {
             std::printf("{\"type\":\"done\",\"stopped\":%s,\"tok_s\":%.2f,\"best_tok_s\":%.2f,\"gen\":%d,\"prefill_ms\":%.0f,\"prefill_tok_s\":%.1f,"
                         "\"d1_acc\":%d,\"d1_try\":%d,\"d2_acc\":%d,\"d2_try\":%d,\"skip\":%d,\"mtp_ms\":%.1f,"
                         "\"dense_ms\":%.1f,\"hc_ms\":%.1f,\"moe_ms\":%.1f,\"io_ms\":%.1f,\"lm_ms\":%.1f,"
@@ -1973,7 +2046,83 @@ int main(int argc, char **argv) {
         return true;
     };
 
-    if (json_chat) {
+    if (serve_mode) {
+        std::signal(SIGINT, handle_sigint_serve);
+        std::signal(SIGTERM, handle_sigint_serve);
+
+        dee_openai::OpenAiServerConfig scfg;
+        scfg.host = serve_host;
+        scfg.port = serve_port;
+        scfg.model_id = serve_model_name;
+        scfg.max_seq = max_seq;
+        scfg.default_max_tokens = gen_set ? max_gen : 2048;
+        scfg.default_temp = temp_set ? temp : 0.20f;
+        scfg.default_repeat_penalty = rp_set ? repeat_penalty : 1.05f;
+        scfg.default_presence_penalty = pres_set ? presence_penalty : 0.0f;
+        scfg.no_think = no_think;
+        scfg.has_fim_tokens = (gguf.token_to_id.count("<|fim_prefix|>") &&
+                               gguf.token_to_id.count("<|fim_suffix|>") &&
+                               gguf.token_to_id.count("<|fim_middle|>"));
+
+        auto gen_fn = [&](const dee_openai::OpenAiGenRequest &req,
+                          const std::function<bool(const std::string &piece)> &on_piece) -> dee_openai::OpenAiGenResult {
+            rt.reset_state();
+            assistant_history.clear();
+            last_ue_inj = UserEngramInjectResult{};
+            int pos = 0;
+
+            std::vector<int32_t> toks = gguf.encode(req.formatted_prompt);
+            const int max_prompt_toks = std::max(1, max_seq - 16);
+            if (static_cast<int>(toks.size()) > max_prompt_toks) {
+                toks.erase(toks.begin(), toks.end() - max_prompt_toks);
+            }
+
+            const int saved_max_gen = max_gen;
+            const float saved_temp = temp;
+            const float saved_top_p = top_p;
+            const float saved_rp = repeat_penalty;
+            const float saved_pres = presence_penalty;
+            const bool saved_no_think = no_think;
+            const int saved_think_budget = think_budget;
+
+            max_gen = std::min(req.max_tokens, std::max(1, max_seq - 1 - static_cast<int>(toks.size())));
+            temp = req.temperature;
+            top_p = req.top_p;
+            repeat_penalty = req.repeat_penalty;
+            presence_penalty = req.presence_penalty;
+            if (req.is_completion) {
+                no_think = true;
+                think_budget = 0;
+            }
+
+            ServerHooks hooks;
+            hooks.on_piece = on_piece;
+            hooks.strip_think = req.strip_think_tags;
+
+            run_turn(toks, pos, false, nullptr, nullptr, false, 0.0, &hooks);
+
+            max_gen = saved_max_gen;
+            temp = saved_temp;
+            top_p = saved_top_p;
+            repeat_penalty = saved_rp;
+            presence_penalty = saved_pres;
+            no_think = saved_no_think;
+            think_budget = saved_think_budget;
+
+            dee_openai::OpenAiGenResult res;
+            res.prompt_tokens = hooks.prompt_tokens;
+            res.completion_tokens = hooks.gen_tokens;
+            res.finish_reason = hooks.hit_length ? "length" : "stop";
+            res.prefill_ms = hooks.prefill_ms;
+            res.tok_s = hooks.tok_s;
+            return res;
+        };
+
+        dee_openai::OpenAiHttpServer server(scfg, gen_fn);
+        server.run(&g_stop_server);
+        save_hot_expert_profile(rt, hot_profile_path);
+        if (use_suffix_spec) cross_sam.save_if_dirty(cross_sam_path, static_cast<uint32_t>(rt.vocab_size));
+    } else if (json_chat) {
         int pos = 0;
         bool first_turn = true;
         bool sys_primed = false;

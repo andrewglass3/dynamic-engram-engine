@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+[[ -t 0 ]] && stty sane 2>/dev/null || true
 
 # One-command macOS (Apple Silicon) setup, download, cache build, and launch script
 # for dynamic-engram-engine (Qwen4-35B-A3B Uncensored + 20.5B Engram).
@@ -274,7 +275,7 @@ DOWNLOAD_ITEMS=()
 [[ ! -f "${PART1}" ]] && DOWNLOAD_ITEMS+=("${GGUF_HF_REPO}|${GGUF_REMOTE_P1}|${PART1}")
 [[ ! -f "${PART2}" ]] && DOWNLOAD_ITEMS+=("${GGUF_HF_REPO}|${GGUF_REMOTE_P2}|${PART2}")
 if [[ ! -f "${ENGRAM_GGUF}" && ! -f "${ENGRAM_ALT}" ]]; then
-  DOWNLOAD_ITEMS+=("${OFFICIAL_REPO}|engram/Qwen4-35B-A3B-engram-Q8_0.gguf|${ENGRAM_GGUF}")
+  DOWNLOAD_ITEMS+=("${OFFICIAL_REPO}|engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file|${ENGRAM_ALT}")
 fi
 
 if [[ ${#DOWNLOAD_ITEMS[@]} -gt 0 ]]; then

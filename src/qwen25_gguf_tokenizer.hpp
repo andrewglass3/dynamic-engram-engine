@@ -381,29 +381,36 @@ public:
         return pieces;
     }
 
-    // Byte-level BPE encode supporting special tags (<|im_start|>, <|im_end|>, <think>, </think>) + exact merge ranks
+    // Byte-level BPE encode supporting special tags (<|im_start|>, <|im_end|>, <think>, </think>, FIM tags) + exact merge ranks
     std::vector<int32_t> encode(const std::string &text) const {
         std::vector<int32_t> ids;
-        static const char *SPECIALS[5] = {"<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>"};
+        static const char *SPECIALS[] = {
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>",
+            "<|fim_prefix|>", "<|fim_middle|>", "<|fim_suffix|>", "<|fim_pad|>",
+            "<|repo_name|>", "<|file_sep|>"
+        };
         std::size_t pos = 0;
         while (pos < text.size()) {
-            // Check for special token match at pos
+            // Check for special token match at pos (only when present in vocab)
             bool matched_special = false;
             for (const char *sp : SPECIALS) {
                 const std::size_t slen = std::strlen(sp);
                 if (text.compare(pos, slen, sp) == 0) {
                     auto it = token_to_id.find(sp);
-                    if (it != token_to_id.end()) ids.push_back(it->second);
-                    pos += slen;
-                    matched_special = true;
-                    break;
+                    if (it != token_to_id.end()) {
+                        ids.push_back(it->second);
+                        pos += slen;
+                        matched_special = true;
+                        break;
+                    }
                 }
             }
             if (matched_special) continue;
 
-            // Find next special token boundary
+            // Find next special token boundary (only for specials present in vocab)
             std::size_t next_sp = text.size();
             for (const char *sp : SPECIALS) {
+                if (token_to_id.find(sp) == token_to_id.end()) continue;
                 const std::size_t found = text.find(sp, pos);
                 if (found != std::string::npos && found < next_sp) next_sp = found;
             }

@@ -1,6 +1,7 @@
 #include "qwen4_cross_session_sam.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_suffix_spec.hpp"
+#include "qwen4_openai_server.hpp"
 #include "user_engram_context.hpp"
 #include "user_engram_delta.hpp"
 #include "user_engram_doc_extract.hpp"
@@ -795,6 +796,39 @@ int main() {
         assert(raw_n == 4 && mlen == 3 && src == 2 && suf_out[0] == 40 && suf_out[1] == 50);
         assert(qwen4_sam_only_batch_count(raw_n, mlen, true) == 2);
         std::printf("[21/21] SAM-only EVICT gating & multi-source lookup OK\n");
+    }
+
+    // 22. OpenAI HTTP Server helpers (JSON parser, ChatML formatter, StopSequenceFilter)
+    {
+        dee_openai::JsonValue v;
+        dee_openai::JsonParser jp(
+            R"({"model":"qwen4-35b-a3b","stream":true,"temperature":0.15,"max_tokens":256,)"
+            R"("stop":["\n\n","<|im_end|>"],"messages":[)"
+            R"({"role":"system","content":"You are a coding assistant."},)"
+            R"({"role":"user","content":[{"type":"text","text":"Fix bug \u00231"}]}]})");
+        assert(jp.parse(v) && v.is_object());
+        assert(v.get_string("model") == "qwen4-35b-a3b");
+        assert(v.get_bool("stream") == true);
+        assert(v.get_number("max_tokens") == 256.0);
+        const auto stops = dee_openai::extract_stop_sequences(v);
+        assert(stops.size() == 2 && stops[0] == "\n\n" && stops[1] == "<|im_end|>");
+        const auto *msgs = v.get("messages");
+        assert(msgs && msgs->is_array() && msgs->arr_val.size() == 2);
+        const std::string chatml = dee_openai::format_chatml_messages(msgs->arr_val, true);
+        assert(chatml.find("<|im_start|>system\nYou are a coding assistant.<|im_end|>\n") == 0);
+        assert(chatml.find("<|im_start|>user\nFix bug #1<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n") != std::string::npos);
+
+        // StopSequenceFilter across split token boundaries
+        dee_openai::StopSequenceFilter sf({"STOP_HERE", "\n\n"});
+        std::string out;
+        out += sf.push("int x = ");
+        out += sf.push("42; ST");
+        assert(!sf.stopped());
+        out += sf.push("OP_HERE trailing");
+        assert(sf.stopped());
+        out += sf.flush();
+        assert(out == "int x = 42; ");
+        std::printf("[22/22] OpenAI server JSON parser, ChatML & StopSequenceFilter OK\n");
     }
 
     std::filesystem::remove(delta_path, ec);
