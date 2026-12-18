@@ -12,7 +12,9 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <vector>
 
@@ -140,10 +142,10 @@ struct FullRank1BitLmSieve {
             const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
             const uint8_t *rb1 = has_second ? (rb0 + rb_stride) : rb0;
             if (rb + 2 < n_rb) {
-                _mm_prefetch(reinterpret_cast<const char *>(rb0 + 2 * rb_stride), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(rb0 + 3 * rb_stride), _MM_HINT_T1);
+                prefetch_t0(rb0 + 2 * rb_stride);
+                prefetch_t1(rb0 + 3 * rb_stride);
             }
-
+#if N100_ARCH_X86_64
             const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);
             const __m256i zero = _mm256_setzero_si256();
             __m256 f00 = _mm256_setzero_ps(), f01 = _mm256_setzero_ps();
@@ -209,6 +211,73 @@ struct FullRank1BitLmSieve {
                 _mm256_storeu_ps(out_scores + (rb + 1) * 16,     f10);
                 _mm256_storeu_ps(out_scores + (rb + 1) * 16 + 8, f11);
             }
+#else
+            float f0[16]{}, f1[16]{};
+            for (int g = 0; g < ng; ++g) {
+                const uint8_t *t0 = rb0 + static_cast<std::size_t>(g) * TILE_BYTES;
+                const uint8_t *t1 = rb1 + static_cast<std::size_t>(g) * TILE_BYTES;
+                const uint16_t *sc0 = reinterpret_cast<const uint16_t *>(t0);
+                const uint16_t *sc1 = reinterpret_cast<const uint16_t *>(t1);
+                const uint8_t *p0 = t0 + 32;
+                const uint8_t *p1 = t1 + 32;
+                const uint8_t *lg = lut_base + static_cast<std::size_t>(g) * 1024ULL;
+                const int32_t x_sum = (xb_base[g] - 192 * 256) / 3;
+                const int32_t bias = 16384 + x_sum;
+                const float xs = xs_base[g];
+#if N100_ARCH_ARM64
+                const uint8x16_t m0f = vdupq_n_u8(0x0F);
+                uint16x8_t u0_lo = vdupq_n_u16(0), u0_hi = vdupq_n_u16(0);
+                uint16x8_t u1_lo = vdupq_n_u16(0), u1_hi = vdupq_n_u16(0);
+                for (int p = 0; p < 32; ++p) {
+                    const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+                    const uint8x16_t lut0 = vld1q_u8(lp);
+                    const uint8x16_t lut1 = vld1q_u8(lp + 16);
+                    const uint8x16_t w0 = vld1q_u8(p0 + static_cast<std::size_t>(p) * 16ULL);
+                    const uint8x16_t a0 = vqtbl1q_u8(lut0, vandq_u8(w0, m0f));
+                    const uint8x16_t b0 = vqtbl1q_u8(lut1, vshrq_n_u8(w0, 4));
+                    u0_lo = vaddw_u8(vaddw_u8(u0_lo, vget_low_u8(a0)), vget_low_u8(b0));
+                    u0_hi = vaddw_u8(vaddw_u8(u0_hi, vget_high_u8(a0)), vget_high_u8(b0));
+                    if (has_second) {
+                        const uint8x16_t w1 = vld1q_u8(p1 + static_cast<std::size_t>(p) * 16ULL);
+                        const uint8x16_t a1 = vqtbl1q_u8(lut0, vandq_u8(w1, m0f));
+                        const uint8x16_t b1 = vqtbl1q_u8(lut1, vshrq_n_u8(w1, 4));
+                        u1_lo = vaddw_u8(vaddw_u8(u1_lo, vget_low_u8(a1)), vget_low_u8(b1));
+                        u1_hi = vaddw_u8(vaddw_u8(u1_hi, vget_high_u8(a1)), vget_high_u8(b1));
+                    }
+                }
+                uint16_t s0[16], s1[16];
+                vst1q_u16(s0, u0_lo); vst1q_u16(s0 + 8, u0_hi);
+                for (int r = 0; r < 16; ++r) {
+                    const int32_t d = (static_cast<int32_t>(s0[r]) << 1) - bias;
+                    f0[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc0[r]) * xs);
+                }
+                if (has_second) {
+                    vst1q_u16(s1, u1_lo); vst1q_u16(s1 + 8, u1_hi);
+                    for (int r = 0; r < 16; ++r) {
+                        const int32_t d = (static_cast<int32_t>(s1[r]) << 1) - bias;
+                        f1[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc1[r]) * xs);
+                    }
+                }
+#else
+                uint32_t s0[16]{}, s1[16]{};
+                for (int p = 0; p < 32; ++p) {
+                    const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+                    const uint8_t *wp0 = p0 + static_cast<std::size_t>(p) * 16ULL;
+                    const uint8_t *wp1 = p1 + static_cast<std::size_t>(p) * 16ULL;
+                    for (int r = 0; r < 16; ++r) {
+                        s0[r] += static_cast<uint32_t>(lp[wp0[r] & 0x0FU]) + static_cast<uint32_t>(lp[16 + (wp0[r] >> 4)]);
+                        if (has_second) s1[r] += static_cast<uint32_t>(lp[wp1[r] & 0x0FU]) + static_cast<uint32_t>(lp[16 + (wp1[r] >> 4)]);
+                    }
+                }
+                for (int r = 0; r < 16; ++r) {
+                    f0[r] += static_cast<float>((static_cast<int32_t>(s0[r]) << 1) - bias) * (fp16_bits_to_f32(sc0[r]) * xs);
+                    if (has_second) f1[r] += static_cast<float>((static_cast<int32_t>(s1[r]) << 1) - bias) * (fp16_bits_to_f32(sc1[r]) * xs);
+                }
+#endif
+            }
+            std::memcpy(out_scores + rb * 16, f0, 16 * sizeof(float));
+            if (has_second) std::memcpy(out_scores + (rb + 1) * 16, f1, 16 * sizeof(float));
+#endif
         }
     }
 
@@ -264,8 +333,8 @@ struct FullRank1BitLmSieve {
         for (int i = 0; i < kc; ++i) {
             if (i + 1 < kc) {
                 const uint8_t *nxt = w_q6k + static_cast<std::size_t>(merged_buf[static_cast<std::size_t>(i + 1)].second) * row_bytes;
-                _mm_prefetch(reinterpret_cast<const char *>(nxt), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(nxt + 256), _MM_HINT_T0);
+                prefetch_t0(nxt);
+                prefetch_t0(nxt + 256);
             }
             const int32_t vid = merged_buf[static_cast<std::size_t>(i)].second;
             logits_out[vid] = vec_dot_q6_k_q8_k_vnni(w_q6k + static_cast<std::size_t>(vid) * row_bytes, x_q8, K);
@@ -320,8 +389,8 @@ struct FullRank1BitLmSieve {
         for (int i = 0; i < kc; ++i) {
             if (i + 1 < kc) {
                 const uint8_t *nxt = w_q8 + static_cast<std::size_t>(merged_buf[static_cast<std::size_t>(i + 1)].second) * row_bytes;
-                _mm_prefetch(reinterpret_cast<const char *>(nxt), _MM_HINT_T0);
-                _mm_prefetch(reinterpret_cast<const char *>(nxt + 256), _MM_HINT_T0);
+                prefetch_t0(nxt);
+                prefetch_t0(nxt + 256);
             }
             const int32_t vid = merged_buf[static_cast<std::size_t>(i)].second;
             logits_out[vid] = vec_dot_q8_0_q8_0_vnni(w_q8 + static_cast<std::size_t>(vid) * row_bytes, xq_stack, K);
@@ -331,6 +400,7 @@ struct FullRank1BitLmSieve {
     // Wave 10C: Batched 1-bit FWHT-256 coarse scan — reads the packed 1-bit sieve ONCE from DDR4 for all B <= 8 tokens!
     void compute_coarse_scores_batch(const float * const *xs, int B, float * const *out_scores, int num_threads) {
         assert(loaded && B >= 1 && B <= 8);
+#if N100_ARCH_X86_64
         A24LTile256Activation acts[8];
         #pragma omp parallel for schedule(static) num_threads(std::min(num_threads, B)) if (B > 1 && num_threads > 1)
         for (int b = 0; b < B; ++b) {
@@ -345,7 +415,7 @@ struct FullRank1BitLmSieve {
         for (int rb = 0; rb < n_rb; ++rb) {
             const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
             if (rb + 1 < n_rb) {
-                _mm_prefetch(reinterpret_cast<const char *>(rb0 + rb_stride), _MM_HINT_T0);
+                prefetch_t0(rb0 + rb_stride);
             }
             const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);
             const __m256i zero = _mm256_setzero_si256();
@@ -392,6 +462,11 @@ struct FullRank1BitLmSieve {
                 _mm256_storeu_ps(out_scores[b] + rb * 16 + 8, f1[b]);
             }
         }
+#else
+        for (int b = 0; b < B; ++b) {
+            compute_coarse_scores(xs[b], out_scores[b], num_threads);
+        }
+#endif
     }
 
     // Batched Full-Rank 1-Bit Sieve -> Exact Q8_0 Top-K Verification (reads 1-bit sieve ONCE for all B <= 8 tokens!)

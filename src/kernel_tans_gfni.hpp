@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <vector>
 
@@ -41,6 +43,7 @@ inline void fill_sparse_ternary_weights(int8_t *w, std::size_t count, double spa
 //           (m=1, s=0) -> 0x01 (+1)
 //           (m=1, s=1) -> 0xFF (-1)
 // ============================================================================
+#if N100_ARCH_X86_64
 inline __m256i gfni_decode_ternary32(uint32_t mask32, uint32_t minus32, __m256i bit_sel, __m256i shuf_A) noexcept {
     const uint64_t ms = static_cast<uint64_t>(mask32) | (static_cast<uint64_t>(minus32) << 32);
     const __m256i ms_vec = _mm256_set1_epi64x(static_cast<long long>(ms));
@@ -61,6 +64,24 @@ inline __m256i gfni_shuf_A_const() noexcept {
         6, 6, 6, 6, 6, 6, 6, 2,
         7, 7, 7, 7, 7, 7, 7, 3);
 }
+#else
+inline int32_t portable_dot_ternary32(uint32_t mask32, uint32_t minus32, const uint8_t *x32) noexcept {
+    int32_t acc = 0;
+    uint32_t pos = mask32 & ~minus32;
+    uint32_t neg = minus32;
+    while (pos) {
+        const int b = __builtin_ctz(pos);
+        acc += static_cast<int32_t>(x32[b]);
+        pos &= pos - 1U;
+    }
+    while (neg) {
+        const int b = __builtin_ctz(neg);
+        acc -= static_cast<int32_t>(x32[b]);
+        neg &= neg - 1U;
+    }
+    return acc;
+}
+#endif
 
 inline uint64_t load_u64_unaligned(const uint8_t *p) noexcept {
     uint64_t v = 0;
@@ -117,6 +138,7 @@ inline void gemv_gfni_2bpw(const GfniPlaneWeights &W, const uint8_t *x_u8, int32
     const uint64_t *w_base = W.data.data();
     const int32_t *bias = W.row_sum_128.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; m += 4) {
         const uint64_t *r0 = w_base + static_cast<std::size_t>(m + 0) * static_cast<std::size_t>(chunks);
@@ -146,6 +168,17 @@ inline void gemv_gfni_2bpw(const GfniPlaneWeights &W, const uint8_t *x_u8, int32
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int m = 0; m < M; ++m) {
+        const uint64_t *r = w_base + static_cast<std::size_t>(m) * static_cast<std::size_t>(chunks);
+        int32_t acc = 0;
+        for (int c = 0; c < chunks; ++c) {
+            acc += portable_dot_ternary32(static_cast<uint32_t>(r[c]), static_cast<uint32_t>(r[c] >> 32), x_u8 + c * 32);
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 // ============================================================================
@@ -233,6 +266,7 @@ inline void gemv_dense_mask_pdep_gfni(
     const uint64_t *s_off = W.sign_row_byte_off.data();
     const int32_t *bias = W.row_sum_128.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; m += 4) {
         const uint32_t *mr0 = m_base + static_cast<std::size_t>(m + 0) * static_cast<std::size_t>(chunks);
@@ -274,6 +308,24 @@ inline void gemv_dense_mask_pdep_gfni(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int m = 0; m < M; ++m) {
+        const uint32_t *mr = m_base + static_cast<std::size_t>(m) * static_cast<std::size_t>(chunks);
+        const uint8_t *sr = s_base + s_off[m];
+        uint64_t bp = 0;
+        int32_t acc = 0;
+        for (int c = 0; c < chunks; ++c) {
+            const uint32_t mask32 = mr[c];
+            const uint32_t pop = static_cast<uint32_t>(__builtin_popcount(mask32));
+            const uint64_t raw = load_u64_unaligned(sr + (bp >> 3)) >> (bp & 7U);
+            bp += pop;
+            const uint32_t minus32 = portable_pdep_u32(static_cast<uint32_t>(raw), mask32);
+            acc += portable_dot_ternary32(mask32, minus32, x_u8 + c * 32);
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 // ============================================================================
@@ -521,6 +573,7 @@ inline void gemv_tans_gfni(
     const uint64_t *s_off = W.sign_row_byte_off.data();
     const int32_t *bias = W.row_sum_128.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; m += 4) {
         // 4 independent interleaved tANS streams hide L1D state-dependency latency!
@@ -584,6 +637,33 @@ inline void gemv_tans_gfni(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int m = 0; m < M; ++m) {
+        const uint8_t *mr = m_base + m_off[m];
+        const uint8_t *sr = s_base + s_off[m];
+        uint32_t st = init_st[m];
+        uint64_t mbp = 0, sbp = 0;
+        int32_t acc = 0;
+        for (int c = 0; c < chunks; ++c) {
+            uint32_t mask32 = 0;
+            for (int n = 0; n < 8; ++n) {
+                const TansDecEntry e = dec[st];
+                const uint64_t raw = load_u64_unaligned(mr + (mbp >> 3)) >> (mbp & 7U);
+                const uint32_t bits = static_cast<uint32_t>(portable_bzhi_u64(raw, e.nb_bits));
+                mbp += e.nb_bits;
+                st = static_cast<uint32_t>(e.base_state) + bits;
+                mask32 |= static_cast<uint32_t>(e.sym) << (n * 4);
+            }
+            const uint32_t pop = static_cast<uint32_t>(__builtin_popcount(mask32));
+            const uint64_t sraw = load_u64_unaligned(sr + (sbp >> 3)) >> (sbp & 7U);
+            sbp += pop;
+            const uint32_t minus32 = portable_pdep_u32(static_cast<uint32_t>(sraw), mask32);
+            acc += portable_dot_ternary32(mask32, minus32, x_u8 + c * 32);
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 } // namespace n100

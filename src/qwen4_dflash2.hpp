@@ -19,7 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <random>
 #include <stdexcept>
@@ -278,7 +280,7 @@ public:
         #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1 && M >= 64)
         for (int m = 0; m < M; ++m) {
             const uint8_t *rp = W_q4 + static_cast<std::size_t>(m) * row_bytes;
-            if (m + 1 < M) _mm_prefetch(reinterpret_cast<const char *>(rp + row_bytes), _MM_HINT_T0);
+            if (m + 1 < M) prefetch_t0(rp + row_bytes);
             int b0 = 0;
             while (b0 < B) {
                 const int rem = B - b0;

@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <vector>
 
@@ -25,6 +27,7 @@ inline void fwht256_inplace(float *v) noexcept {
     for (int len = 1; len < 256; len <<= 1) {
         const int step = len << 1;
         for (int i = 0; i < 256; i += step) {
+#if N100_ARCH_X86_64
             if (len >= 8) {
                 for (int j = 0; j < len; j += 8) {
                     const __m256 a = _mm256_loadu_ps(v + i + j);
@@ -32,7 +35,9 @@ inline void fwht256_inplace(float *v) noexcept {
                     _mm256_storeu_ps(v + i + j,       _mm256_add_ps(a, b));
                     _mm256_storeu_ps(v + i + len + j, _mm256_sub_ps(a, b));
                 }
-            } else {
+            } else
+#endif
+            {
                 for (int j = 0; j < len; ++j) {
                     const float a = v[i + j];
                     const float b = v[i + len + j];
@@ -42,10 +47,14 @@ inline void fwht256_inplace(float *v) noexcept {
             }
         }
     }
+#if N100_ARCH_X86_64
     const __m256 vnorm = _mm256_set1_ps(1.0f / 16.0f);
     for (int i = 0; i < 256; i += 8) {
         _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vnorm));
     }
+#else
+    for (int i = 0; i < 256; ++i) v[i] *= (1.0f / 16.0f);
+#endif
 }
 
 // Deterministic Rademacher sign vector (+/-1) for block-256 randomized Hadamard rotation
@@ -108,20 +117,13 @@ inline void prepare_a2_4l_tile256_act(
         const float *isg = inv_smooth ? (inv_smooth + static_cast<std::size_t>(g) * 256ULL) : nullptr;
         if (use_fwht) {
             if (isg) {
-                for (int i = 0; i < 256; i += 8) {
-                    const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xg + i), _mm256_loadu_ps(isg + i));
-                    _mm256_store_ps(buf + i, _mm256_mul_ps(v, _mm256_load_ps(rademacher + i)));
-                }
+                for (int i = 0; i < 256; ++i) buf[i] = xg[i] * isg[i] * rademacher[i];
             } else {
-                for (int i = 0; i < 256; i += 8) {
-                    _mm256_store_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(xg + i), _mm256_load_ps(rademacher + i)));
-                }
+                for (int i = 0; i < 256; ++i) buf[i] = xg[i] * rademacher[i];
             }
             fwht256_inplace(buf);
         } else if (isg) {
-            for (int i = 0; i < 256; i += 8) {
-                _mm256_store_ps(buf + i, _mm256_mul_ps(_mm256_loadu_ps(xg + i), _mm256_loadu_ps(isg + i)));
-            }
+            for (int i = 0; i < 256; ++i) buf[i] = xg[i] * isg[i];
         } else {
             std::memcpy(buf, xg, 256 * sizeof(float));
         }
@@ -318,6 +320,7 @@ inline void gemv_a2_4l_tile256_raw(
     const int32_t *xb_base  = act.x_bias.data();
     const std::size_t rb_stride = static_cast<std::size_t>(ng) * A24LTile256Matrix::TILE_BYTES;
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
     for (int rb = 0; rb < n_rb; rb += 2) {
         const bool has_second = (rb + 1) < n_rb;
@@ -401,6 +404,75 @@ inline void gemv_a2_4l_tile256_raw(
             _mm256_storeu_ps(y + (rb + 1) * 16 + 8, f32_11);
         }
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+    for (int rb = 0; rb < n_rb; ++rb) {
+        const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
+        if (rb + 1 < n_rb) prefetch_t0(rb0 + rb_stride);
+        float acc_f[16]{};
+        for (int g = 0; g < ng; ++g) {
+            const uint8_t *t0 = rb0 + static_cast<std::size_t>(g) * A24LTile256Matrix::TILE_BYTES;
+            const uint16_t *sc16 = reinterpret_cast<const uint16_t *>(t0);
+            const uint8_t *p0 = t0 + 32;
+            const uint8_t *lg = lut_base + static_cast<std::size_t>(g) * 1024ULL;
+#if N100_ARCH_ARM64
+            const uint8x16_t m0f = vdupq_n_u8(0x0F);
+            uint16x8_t a_lo = vdupq_n_u16(0), a_hi = vdupq_n_u16(0);
+            for (int p = 0; p < 32; ++p) {
+                const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+                const uint8_t *wp = p0 + static_cast<std::size_t>(p) * 32ULL;
+                const uint8x16_t lut0 = vld1q_u8(lp);
+                const uint8x16_t lut1 = vld1q_u8(lp + 16);
+                const uint8x16_t w0 = vld1q_u8(wp);
+                const uint8x16_t w1 = vld1q_u8(wp + 16);
+                const uint8x16_t l0 = vqtbl1q_u8(lut0, vandq_u8(w0, m0f));
+                const uint8x16_t h0 = vqtbl1q_u8(lut0, vshrq_n_u8(w0, 4));
+                const uint8x16_t l1 = vqtbl1q_u8(lut1, vandq_u8(w1, m0f));
+                const uint8x16_t h1 = vqtbl1q_u8(lut1, vshrq_n_u8(w1, 4));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(l0));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(h0));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(h0));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(l1));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(h1));
+                a_lo = vaddw_u8(a_lo, vget_low_u8(h1));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(l0));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(h0));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(h0));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(l1));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(h1));
+                a_hi = vaddw_u8(a_hi, vget_high_u8(h1));
+            }
+            uint16_t sum16[16];
+            vst1q_u16(sum16, a_lo);
+            vst1q_u16(sum16 + 8, a_hi);
+            const int32_t bias = xb_base[g];
+            const float xs = xs_base[g];
+            for (int r = 0; r < 16; ++r) {
+                const int32_t d = (static_cast<int32_t>(sum16[r]) << 1) - bias;
+                acc_f[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc16[r]) * xs);
+            }
+#else
+            uint32_t sum32[16]{};
+            for (int p = 0; p < 32; ++p) {
+                const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+                const uint8_t *wp = p0 + static_cast<std::size_t>(p) * 32ULL;
+                for (int r = 0; r < 16; ++r) {
+                    const uint8_t w0 = wp[r], w1 = wp[16 + r];
+                    sum32[r] += static_cast<uint32_t>(lp[w0 & 0x0FU]) + 2U * static_cast<uint32_t>(lp[w0 >> 4])
+                              + static_cast<uint32_t>(lp[16 + (w1 & 0x0FU)]) + 2U * static_cast<uint32_t>(lp[16 + (w1 >> 4)]);
+                }
+            }
+            const int32_t bias = xb_base[g];
+            const float xs = xs_base[g];
+            for (int r = 0; r < 16; ++r) {
+                const int32_t d = (static_cast<int32_t>(sum32[r]) << 1) - bias;
+                acc_f[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc16[r]) * xs);
+            }
+#endif
+        }
+        std::memcpy(y + rb * 16, acc_f, 16 * sizeof(float));
+    }
+#endif
 }
 
 inline void gemv_a2_4l_tile256(
@@ -559,8 +631,9 @@ inline void gemv_a2_8l_tile256_one_rb(
     const std::size_t rb_stride = static_cast<std::size_t>(ng) * A28LTile256Matrix::TILE_BYTES;
 
     const uint8_t *rb0 = w_base + static_cast<std::size_t>(rb) * rb_stride;
-    if (rb + 1 < n_rb) _mm_prefetch(reinterpret_cast<const char *>(rb0 + rb_stride), _MM_HINT_T0);
-    if (rb + 2 < n_rb) _mm_prefetch(reinterpret_cast<const char *>(rb0 + 2 * rb_stride), _MM_HINT_T1);
+    if (rb + 1 < n_rb) prefetch_t0(rb0 + rb_stride);
+    if (rb + 2 < n_rb) prefetch_t1(rb0 + 2 * rb_stride);
+#if N100_ARCH_X86_64
     const __m256i mask_0f = _mm256_set1_epi8(0x0F);
     const __m128i mask_0f_128 = _mm_set1_epi8(0x0F);
     const __m256i zero = _mm256_setzero_si256();
@@ -619,6 +692,78 @@ inline void gemv_a2_8l_tile256_one_rb(
 
     _mm256_storeu_ps(y + rb * 16,     f32_00);
     _mm256_storeu_ps(y + rb * 16 + 8, f32_01);
+#else
+    float acc_f[16]{};
+    for (int g = 0; g < ng; ++g) {
+        const uint8_t *t0  = rb0 + static_cast<std::size_t>(g) * A28LTile256Matrix::TILE_BYTES;
+        const uint16_t *sc16 = reinterpret_cast<const uint16_t *>(t0);
+        const uint8_t *p01 = t0 + 32;
+        const uint8_t *p2  = t0 + 32 + 1024;
+        const uint8_t *lg  = lut_base + static_cast<std::size_t>(g) * 1024ULL;
+#if N100_ARCH_ARM64
+        const uint8x16_t m0f = vdupq_n_u8(0x0F);
+        uint16x8_t u0_lo = vdupq_n_u16(0), u0_hi = vdupq_n_u16(0);
+        uint16x8_t u1_lo = vdupq_n_u16(0), u1_hi = vdupq_n_u16(0);
+        uint16x8_t u2_lo = vdupq_n_u16(0), u2_hi = vdupq_n_u16(0);
+        for (int p = 0; p < 32; ++p) {
+            const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp01 = p01 + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp2  = p2  + static_cast<std::size_t>(p) * 16ULL;
+            const uint8x16_t lut0 = vld1q_u8(lp);
+            const uint8x16_t lut1 = vld1q_u8(lp + 16);
+            const uint8x16_t w0 = vld1q_u8(wp01);
+            const uint8x16_t w1 = vld1q_u8(wp01 + 16);
+            const uint8x16_t w2 = vld1q_u8(wp2);
+            const uint8x16_t b0_0 = vqtbl1q_u8(lut0, vandq_u8(w0, m0f));
+            const uint8x16_t b1_0 = vqtbl1q_u8(lut0, vshrq_n_u8(w0, 4));
+            const uint8x16_t b2_0 = vqtbl1q_u8(lut0, vandq_u8(w2, m0f));
+            const uint8x16_t b0_1 = vqtbl1q_u8(lut1, vandq_u8(w1, m0f));
+            const uint8x16_t b1_1 = vqtbl1q_u8(lut1, vshrq_n_u8(w1, 4));
+            const uint8x16_t b2_1 = vqtbl1q_u8(lut1, vshrq_n_u8(w2, 4));
+            u0_lo = vaddw_u8(vaddw_u8(u0_lo, vget_low_u8(b0_0)), vget_low_u8(b0_1));
+            u0_hi = vaddw_u8(vaddw_u8(u0_hi, vget_high_u8(b0_0)), vget_high_u8(b0_1));
+            u1_lo = vaddw_u8(vaddw_u8(u1_lo, vget_low_u8(b1_0)), vget_low_u8(b1_1));
+            u1_hi = vaddw_u8(vaddw_u8(u1_hi, vget_high_u8(b1_0)), vget_high_u8(b1_1));
+            u2_lo = vaddw_u8(vaddw_u8(u2_lo, vget_low_u8(b2_0)), vget_low_u8(b2_1));
+            u2_hi = vaddw_u8(vaddw_u8(u2_hi, vget_high_u8(b2_0)), vget_high_u8(b2_1));
+        }
+        uint16_t s0[16], s1[16], s2[16];
+        vst1q_u16(s0, u0_lo); vst1q_u16(s0 + 8, u0_hi);
+        vst1q_u16(s1, u1_lo); vst1q_u16(s1 + 8, u1_hi);
+        vst1q_u16(s2, u2_lo); vst1q_u16(s2 + 8, u2_hi);
+        const int32_t x_sum = (xb_base[g] - 192 * 256) / 3;
+        const int32_t bias = 114688 + 7 * x_sum;
+        const float xs = xs_base[g];
+        for (int r = 0; r < 16; ++r) {
+            const int32_t u = static_cast<int32_t>(s0[r]) + (static_cast<int32_t>(s1[r]) << 1) + (static_cast<int32_t>(s2[r]) << 2);
+            const int32_t d = (u << 1) - bias;
+            acc_f[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc16[r]) * xs);
+        }
+#else
+        uint32_t u0[16]{}, u1[16]{}, u2[16]{};
+        for (int p = 0; p < 32; ++p) {
+            const uint8_t *lp = lg + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp01 = p01 + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp2  = p2  + static_cast<std::size_t>(p) * 16ULL;
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t w0 = wp01[r], w1 = wp01[16 + r], w2 = wp2[r];
+                u0[r] += static_cast<uint32_t>(lp[w0 & 0x0FU]) + static_cast<uint32_t>(lp[16 + (w1 & 0x0FU)]);
+                u1[r] += static_cast<uint32_t>(lp[w0 >> 4])    + static_cast<uint32_t>(lp[16 + (w1 >> 4)]);
+                u2[r] += static_cast<uint32_t>(lp[w2 & 0x0FU]) + static_cast<uint32_t>(lp[16 + (w2 >> 4)]);
+            }
+        }
+        const int32_t x_sum = (xb_base[g] - 192 * 256) / 3;
+        const int32_t bias = 114688 + 7 * x_sum;
+        const float xs = xs_base[g];
+        for (int r = 0; r < 16; ++r) {
+            const int32_t u = static_cast<int32_t>(u0[r] + (u1[r] << 1) + (u2[r] << 2));
+            const int32_t d = (u << 1) - bias;
+            acc_f[r] += static_cast<float>(d) * (fp16_bits_to_f32(sc16[r]) * xs);
+        }
+#endif
+    }
+    std::memcpy(y + rb * 16, acc_f, 16 * sizeof(float));
+#endif
 }
 
 inline void gemv_a2_8l_tile256_raw(
@@ -644,6 +789,7 @@ template <int B>
 inline void gemm_a2_4l_tile256_batch_tmpl(
     const uint8_t *w_base, int M, int K,
     const A24LTile256Activation *const *acts, float *const *ys, int num_threads) {
+#if N100_ARCH_X86_64
     const int n_rb = M / 16;
     const int ng   = K / 256;
     const std::size_t rb_stride = static_cast<std::size_t>(ng) * A24LTile256Matrix::TILE_BYTES;
@@ -700,6 +846,11 @@ inline void gemm_a2_4l_tile256_batch_tmpl(
             _mm256_storeu_ps(ys[b] + rb * 16 + 8, f1[b]);
         }
     }
+#else
+    for (int b = 0; b < B; ++b) {
+        gemv_a2_4l_tile256_raw(w_base, M, K, *acts[b], ys[b], num_threads);
+    }
+#endif
 }
 
 inline void gemm_a2_4l_tile256_batch_ptrs(
@@ -731,6 +882,7 @@ template <int B>
 inline void gemm_a2_8l_tile256_batch_tmpl(
     const uint8_t *w_base, int M, int K,
     const A24LTile256Activation *const *acts, float *const *ys, int num_threads) {
+#if N100_ARCH_X86_64
     const int n_rb = M / 16;
     const int ng   = K / 256;
     const std::size_t rb_stride = static_cast<std::size_t>(ng) * A28LTile256Matrix::TILE_BYTES;
@@ -801,6 +953,11 @@ inline void gemm_a2_8l_tile256_batch_tmpl(
             _mm256_storeu_ps(ys[b] + rb * 16 + 8, f1[b]);
         }
     }
+#else
+    for (int b = 0; b < B; ++b) {
+        gemv_a2_8l_tile256_raw(w_base, M, K, *acts[b], ys[b], num_threads);
+    }
+#endif
 }
 
 inline void gemm_a2_8l_tile256_batch_ptrs(

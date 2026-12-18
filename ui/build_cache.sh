@@ -5,11 +5,41 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CLI_BIN="${ROOT_DIR}/build/dynamic_engram_cli"
 
+if [[ -z "${MODEL_DIR:-}" && -z "${MODEL_GGUF:-}" ]]; then
+  if [[ -f "${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf" ]]; then
+    MODEL_DIR="${ROOT_DIR}/models"
+    MODEL_GGUF="${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
+  elif [[ -f "${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf" ]]; then
+    MODEL_DIR="${ROOT_DIR}/models"
+    MODEL_GGUF="${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"
+  elif [[ -f "${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" ]]; then
+    MODEL_DIR="${ROOT_DIR}/models"
+    MODEL_GGUF="${ROOT_DIR}/models/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+  fi
+fi
 MODEL_DIR="${MODEL_DIR:-${HOME}/modele/Qwen4-35B-A3B}"
-MODEL_GGUF="${MODEL_GGUF:-${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
-ENGRAM_FILE="${ENGRAM_FILE:-${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}"
+if [[ -z "${MODEL_GGUF:-}" ]]; then
+  if [[ -f "${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf" ]]; then
+    MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
+  elif [[ -f "${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf" ]]; then
+    MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"
+  elif [[ -f "${MODEL_DIR}/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" ]]; then
+    MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+  else
+    MODEL_GGUF="${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+  fi
+fi
+if [[ -z "${ENGRAM_FILE:-}" ]]; then
+  if [[ -f "${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file" ]]; then
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+  elif [[ -f "${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf" ]]; then
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf"
+  else
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+  fi
+fi
 CACHE_FILE="${CACHE_FILE:-${MODEL_GGUF}.tiered_v2.n100cache}"
-THREADS="${THREADS:-$(nproc 2>/dev/null || echo 4)}"
+THREADS="${THREADS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)}"
 FORCE=0
 
 for arg in "$@"; do
@@ -48,7 +78,11 @@ if [[ -f "${CACHE_FILE}" && ${FORCE} -eq 0 ]]; then
 fi
 
 OUT_DIR="$(dirname "${CACHE_FILE}")"
-AVAIL_GB="$(df -BG --output=avail "${OUT_DIR}" | tail -n1 | tr -dc '0-9')"
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  AVAIL_GB="$(df -g "${OUT_DIR}" | awk 'NR==2 {print $4}')"
+else
+  AVAIL_GB="$(df -BG --output=avail "${OUT_DIR}" | tail -n1 | tr -dc '0-9')"
+fi
 if [[ -n "${AVAIL_GB}" && ${AVAIL_GB} -lt 11 ]]; then
   echo "WARNING: Only ${AVAIL_GB} GB free in ${OUT_DIR}. Building the tiered v2 cache needs ~10 GB." >&2
 fi

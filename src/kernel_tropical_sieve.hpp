@@ -8,13 +8,16 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <limits>
 #include <numeric>
 #include <vector>
 
 namespace n100 {
 
+#if N100_ARCH_X86_64
 inline float hsum256_ps(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -23,6 +26,7 @@ inline float hsum256_ps(__m256 v) noexcept {
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
 }
+#endif
 
 // ============================================================================
 // Conservative INT4 Tropical (max, +) Bounding Envelope Page (D = 128)
@@ -68,6 +72,7 @@ inline TropicalHeadIndex build_tropical_index_from_fp16(
         const int t0 = b * block_size;
         for (int t = 0; t < block_size; ++t) {
             const uint16_t *kp = k_fp16 + static_cast<std::size_t>(t0 + t) * 128ULL;
+#if N100_ARCH_X86_64
             for (int c = 0; c < 128; c += 8) {
                 const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c));
                 const __m256 f8 = _mm256_cvtph_ps(h8);
@@ -77,6 +82,14 @@ inline TropicalHeadIndex build_tropical_index_from_fp16(
                     if (tmp[j] > kmax[c + j]) kmax[c + j] = tmp[j];
                 }
             }
+#else
+            (void)tmp;
+            for (int c = 0; c < 128; ++c) {
+                const float v = fp16_bits_to_f32(kp[c]);
+                if (v < kmin[c]) kmin[c] = v;
+                if (v > kmax[c]) kmax[c] = v;
+            }
+#endif
         }
 
         float lo = kmin[0], hi = kmax[0];
@@ -110,6 +123,7 @@ inline TropicalHeadIndex build_tropical_index_from_fp16(
 inline void score_tropical_avx2_fp32(
     const TropicalHeadIndex &idx, const float *q, float *out_scores) {
     const int nb = idx.num_blocks;
+#if N100_ARCH_X86_64
     const __m128i mask_0f = _mm_set1_epi8(0x0F);
 
     for (int b = 0; b < nb; ++b) {
@@ -134,6 +148,18 @@ inline void score_tropical_avx2_fp32(
         }
         out_scores[b] = hsum256_ps(acc);
     }
+#else
+    for (int b = 0; b < nb; ++b) {
+        const TropicalPageInt4 &pg = idx.pages[static_cast<std::size_t>(b)];
+        float acc = 0.0f;
+        for (int c = 0; c < 128; ++c) {
+            const float klo = pg.lo + pg.scale * static_cast<float>(pg.bounds[c] & 0x0FU);
+            const float khi = pg.lo + pg.scale * static_cast<float>(pg.bounds[c] >> 4);
+            acc += std::max(q[c] * klo, q[c] * khi);
+        }
+        out_scores[b] = acc;
+    }
+#endif
 }
 
 // ============================================================================
@@ -179,6 +205,7 @@ inline TropicalQuerySplitI8 prepare_tropical_query_i8(const float *q) {
 inline void score_tropical_vnni_i8(
     const TropicalHeadIndex &idx, const TropicalQuerySplitI8 &qs, float *out_scores) {
     const int nb = idx.num_blocks;
+#if N100_ARCH_X86_64
     const __m256i mask_0f = _mm256_set1_epi8(0x0F);
 
     const __m256i qp0 = _mm256_load_si256(reinterpret_cast<const __m256i *>(qs.q_pos + 0));
@@ -213,6 +240,17 @@ inline void score_tropical_vnni_i8(
         const int32_t dot_i32 = hsum256_epi32(acc);
         out_scores[b] = pg.lo * qs.q_sum + pg.scale * qs.q_scale * static_cast<float>(dot_i32);
     }
+#else
+    for (int b = 0; b < nb; ++b) {
+        const TropicalPageInt4 &pg = idx.pages[static_cast<std::size_t>(b)];
+        int32_t dot_i32 = 0;
+        for (int c = 0; c < 128; ++c) {
+            dot_i32 += static_cast<int32_t>(pg.bounds[c] >> 4)    * static_cast<int32_t>(qs.q_pos[c]);
+            dot_i32 += static_cast<int32_t>(pg.bounds[c] & 0x0FU) * static_cast<int32_t>(qs.q_neg[c]);
+        }
+        out_scores[b] = pg.lo * qs.q_sum + pg.scale * qs.q_scale * static_cast<float>(dot_i32);
+    }
+#endif
 }
 
 // ============================================================================
@@ -245,10 +283,15 @@ inline SimHashCentroidIndex build_simhash_centroid_index(
         const int t0 = b * block_size;
         for (int t = 0; t < block_size; ++t) {
             const uint16_t *kp = k_fp16 + static_cast<std::size_t>(t0 + t) * 128ULL;
+#if N100_ARCH_X86_64
             for (int c = 0; c < 128; c += 8) {
                 _mm256_storeu_ps(tmp, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c))));
                 for (int j = 0; j < 8; ++j) mean[c + j] += tmp[j];
             }
+#else
+            (void)tmp;
+            for (int c = 0; c < 128; ++c) mean[c] += fp16_bits_to_f32(kp[c]);
+#endif
         }
         for (int c = 0; c < 128; ++c) mean[c] *= inv_bs;
 
@@ -302,6 +345,7 @@ inline void attention_fp16_blocks_avx2(
         const int t0 = block_ids[bi] * block_size;
         for (int t = 0; t < block_size; ++t) {
             const uint16_t *kp = k_fp16 + static_cast<std::size_t>(t0 + t) * 128ULL;
+#if N100_ARCH_X86_64
             __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
             for (int c = 0; c < 128; c += 16) {
                 const __m256 k0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c)));
@@ -310,6 +354,11 @@ inline void attention_fp16_blocks_avx2(
                 a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + c + 8), k1, a1);
             }
             const float l = hsum256_ps(_mm256_add_ps(a0, a1)) * inv_sqrt_d;
+#else
+            float acc = 0.0f;
+            for (int c = 0; c < 128; ++c) acc += q[c] * fp16_bits_to_f32(kp[c]);
+            const float l = acc * inv_sqrt_d;
+#endif
             logits_scratch[static_cast<std::size_t>(pos++)] = l;
             if (l > max_logit) max_logit = l;
         }
@@ -332,13 +381,17 @@ inline void attention_fp16_blocks_avx2(
         for (int t = 0; t < block_size; ++t) {
             const float w = logits_scratch[static_cast<std::size_t>(pos++)] * inv_sum;
             if (w < 1e-7f) continue; // fast skip near-zero weights
-            const __m256 vw = _mm256_set1_ps(w);
             const uint16_t *vp = v_fp16 + static_cast<std::size_t>(t0 + t) * 128ULL;
+#if N100_ARCH_X86_64
+            const __m256 vw = _mm256_set1_ps(w);
             for (int c = 0; c < 128; c += 8) {
                 const __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(vp + c)));
                 const __m256 cur = _mm256_loadu_ps(out_vec + c);
                 _mm256_storeu_ps(out_vec + c, _mm256_fmadd_ps(vw, vv, cur));
             }
+#else
+            for (int c = 0; c < 128; ++c) out_vec[c] += w * fp16_bits_to_f32(vp[c]);
+#endif
         }
     }
 }

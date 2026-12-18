@@ -5,6 +5,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
 #include <vector>
@@ -90,18 +91,65 @@ public:
             return cols;
         };
 
+        auto get_term_cols = []() -> int {
+            winsize ws{};
+            if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) {
+                return static_cast<int>(ws.ws_col);
+            }
+            return 80;
+        };
+
+        int prev_cursor_row = 0;
+        int prev_end_row = 0;
+
+        auto move_to_bottom = [&]() {
+            if (prev_end_row > prev_cursor_row) {
+                std::printf("\033[%dB", prev_end_row - prev_cursor_row);
+            }
+            prev_cursor_row = prev_end_row;
+        };
+
         auto redraw = [&]() {
-            // For single-line display (replace embedded newlines with spaces when navigating multi-line history)
+            // Move cursor back to the first row of the current prompt and clear all wrapped rows below it
+            if (prev_cursor_row > 0) {
+                std::printf("\033[%dA", prev_cursor_row);
+            }
+            std::printf("\r\033[J");
+
+            // For single-line display (replace embedded newlines/tabs with spaces so column math matches)
             std::string vis = buf;
             for (char &ch : vis) {
-                if (ch == '\n' || ch == '\r') ch = ' ';
+                if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
             }
-            std::printf("\r%s%s\033[K", prompt_display.c_str(), vis.c_str());
-            const int right_cols = utf8_cols(vis, cursor, vis.size());
-            if (right_cols > 0) {
-                std::printf("\033[%dD", right_cols);
+            std::printf("%s%s", prompt_display.c_str(), vis.c_str());
+
+            const int term_cols = get_term_cols();
+            const int vis_cols = utf8_cols(vis, 0, vis.size());
+            const int cursor_vis_cols = utf8_cols(vis, 0, cursor);
+            const int total_cols = prompt_visible_cols + vis_cols;
+            const int cursor_total_cols = prompt_visible_cols + cursor_vis_cols;
+
+            // Resolve VT100/xterm pending-wrap when ending exactly on the rightmost column
+            if (total_cols > 0 && (total_cols % term_cols) == 0) {
+                std::printf("\r\n");
             }
-            (void)prompt_visible_cols;
+
+            const int end_row = total_cols / term_cols;
+            const int target_row = cursor_total_cols / term_cols;
+            const int target_col = cursor_total_cols % term_cols;
+
+            if (cursor < buf.size()) {
+                if (end_row > target_row) {
+                    std::printf("\033[%dA", end_row - target_row);
+                }
+                std::printf("\r");
+                if (target_col > 0) {
+                    std::printf("\033[%dC", target_col);
+                }
+            }
+
+            prev_cursor_row = target_row;
+            prev_end_row = end_row;
             std::fflush(stdout);
         };
 
@@ -120,6 +168,7 @@ public:
         unsigned char c = 0;
         while (read_byte(c)) {
             if (c == '\r' || c == '\n') {
+                move_to_bottom();
                 std::printf("\n");
                 std::fflush(stdout);
                 out = std::move(buf);
@@ -140,10 +189,13 @@ public:
             }
             if (c == 3) { // Ctrl+C
                 if (!buf.empty()) {
+                    move_to_bottom();
                     buf.clear();
                     cursor = 0;
                     hist_idx = static_cast<int>(history_.size());
                     std::printf("^C\n");
+                    prev_cursor_row = 0;
+                    prev_end_row = 0;
                     redraw();
                     continue;
                 }
@@ -191,6 +243,8 @@ public:
             }
             if (c == 12) { // Ctrl+L (clear screen)
                 std::printf("\033[2J\033[H");
+                prev_cursor_row = 0;
+                prev_end_row = 0;
                 redraw();
                 continue;
             }
@@ -272,6 +326,7 @@ public:
                             }
                         }
                         if (lines > 1) {
+                            move_to_bottom();
                             buf.insert(cursor, norm);
                             std::printf("\n%s  📋 Pasted %d lines (%zu B)%s\n",
                                         dim_col, lines, norm.size(), rst_col);

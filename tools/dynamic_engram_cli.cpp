@@ -111,6 +111,9 @@ static std::string unescape_msg_line(const std::string &s) {
 }
 
 static double read_vmrss_mib() {
+#if defined(__APPLE__)
+    return n100::platform_vmrss_mib();
+#else
     std::ifstream f("/proc/self/status");
     std::string line;
     while (std::getline(f, line)) {
@@ -120,9 +123,13 @@ static double read_vmrss_mib() {
         }
     }
     return 0.0;
+#endif
 }
 
 static double read_mem_available_mib() {
+#if defined(__APPLE__)
+    return n100::platform_mem_available_mib();
+#else
     std::ifstream f("/proc/meminfo");
     std::string line;
     while (std::getline(f, line)) {
@@ -132,6 +139,7 @@ static double read_mem_available_mib() {
         }
     }
     return 0.0;
+#endif
 }
 
 static void build_top_kp_dist(

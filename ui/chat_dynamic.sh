@@ -13,12 +13,23 @@ has_think_opt=0
 has_temp=0
 has_rp=0
 has_pres=0
-for arg in "$@"; do
-  case "${arg}" in
-    --think-budget) has_think_opt=1 ;;
-    --temp) has_temp=1 ;;
-    --repeat-penalty) has_rp=1 ;;
-    --presence-penalty) has_pres=1 ;;
+MODEL_CHOICE_FLAG=""
+FORWARD_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --model)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --model requires a value (uncensored, uncensored-q8, official, or a .gguf path)" >&2
+        exit 1
+      fi
+      MODEL_CHOICE_FLAG="$2"
+      shift 2
+      ;;
+    --think-budget) has_think_opt=1; FORWARD_ARGS+=("$1"); shift ;;
+    --temp) has_temp=1; FORWARD_ARGS+=("$1"); shift ;;
+    --repeat-penalty) has_rp=1; FORWARD_ARGS+=("$1"); shift ;;
+    --presence-penalty) has_pres=1; FORWARD_ARGS+=("$1"); shift ;;
+    *) FORWARD_ARGS+=("$1"); shift ;;
   esac
 done
 
@@ -34,9 +45,83 @@ else
   [[ ${has_pres} -eq 0 ]] && SAMPLING_ARGS+=(--presence-penalty 0.0)
 fi
 
-MODEL_DIR="${MODEL_DIR:-${HOME}/modele/Qwen4-35B-A3B}"
-MODEL_GGUF="${MODEL_GGUF:-${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
-ENGRAM_FILE="${ENGRAM_FILE:-${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}"
+if [[ -z "${MODEL_DIR:-}" ]]; then
+  if [[ -d "${ROOT_DIR}/models/gguf" ]] && compgen -G "${ROOT_DIR}/models/gguf/*.gguf" >/dev/null 2>&1; then
+    MODEL_DIR="${ROOT_DIR}/models"
+  else
+    MODEL_DIR="${HOME}/modele/Qwen4-35B-A3B"
+  fi
+fi
+
+if [[ -n "${MODEL_CHOICE_FLAG}" ]]; then
+  case "${MODEL_CHOICE_FLAG}" in
+    uncensored)
+      MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M-00001-of-00002.gguf"
+      ;;
+    uncensored-q8)
+      MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-Uncensored-Q8_0-00001-of-00002.gguf"
+      ;;
+    official)
+      if [[ -f "${MODEL_DIR}/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" ]]; then
+        MODEL_GGUF="${MODEL_DIR}/gguf/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+      else
+        MODEL_GGUF="${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+      fi
+      ;;
+    *)
+      MODEL_GGUF="${MODEL_CHOICE_FLAG}"
+      ;;
+  esac
+fi
+
+if [[ -z "${MODEL_GGUF:-}" ]]; then
+  FOUND_MODELS=()
+  for dir in "${MODEL_DIR}/gguf" "${MODEL_DIR}/UD-Q4_K_M" "${MODEL_DIR}"; do
+    [[ -d "${dir}" ]] || continue
+    while IFS= read -r f; do
+      [[ -n "${f}" ]] || continue
+      # Skip non-first shards (*-00002-of-*.gguf, etc.), mmproj, LoRA, and engram files
+      base="$(basename "${f}")"
+      [[ "${base}" == *-0000[2-9]-of-*.gguf ]] && continue
+      [[ "${base}" == mmproj-* ]] && continue
+      [[ "${base}" == *LoRA* ]] && continue
+      [[ "${base}" == *engram* ]] && continue
+      FOUND_MODELS+=("${f}")
+    done < <(find "${dir}" -maxdepth 1 -type f -name '*.gguf' 2>/dev/null | sort)
+  done
+
+  if [[ ${#FOUND_MODELS[@]} -gt 1 && -t 0 ]]; then
+    echo "Multiple models found in ${MODEL_DIR}:"
+    idx=1
+    for m in "${FOUND_MODELS[@]}"; do
+      tag=""
+      [[ -f "${m}.tiered_v2.n100cache" ]] && tag=" [cached]"
+      echo "  ${idx}) $(basename "${m}")${tag}"
+      idx=$((idx + 1))
+    done
+    read -r -p "Select model [1-${#FOUND_MODELS[@]}] (default 1): " PICK
+    PICK="${PICK:-1}"
+    if ! [[ "${PICK}" =~ ^[0-9]+$ ]] || [[ "${PICK}" -lt 1 || "${PICK}" -gt ${#FOUND_MODELS[@]} ]]; then
+      echo "Error: invalid selection '${PICK}'." >&2
+      exit 1
+    fi
+    MODEL_GGUF="${FOUND_MODELS[$((PICK - 1))]}"
+    echo
+  elif [[ ${#FOUND_MODELS[@]} -ge 1 ]]; then
+    MODEL_GGUF="${FOUND_MODELS[0]}"
+  else
+    MODEL_GGUF="${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"
+  fi
+fi
+if [[ -z "${ENGRAM_FILE:-}" ]]; then
+  if [[ -f "${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file" ]]; then
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+  elif [[ -f "${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf" ]]; then
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf"
+  else
+    ENGRAM_FILE="${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+  fi
+fi
 CACHE_FILE="${CACHE_FILE:-${MODEL_GGUF}.tiered_v2.n100cache}"
 CLI_BIN="${ROOT_DIR}/build/dynamic_engram_cli"
 
@@ -68,5 +153,5 @@ exec "${CLI_BIN}" \
   --moe-top-p 1.00 \
   --gen 2048 \
   --system "You are a helpful, concise assistant. Reply directly in the same language as the user. Output only the final answer; never write internal reasoning, planning, or meta-commentary." \
-  "${SAMPLING_ARGS[@]}" \
-  "$@"
+  "${SAMPLING_ARGS[@]+"${SAMPLING_ARGS[@]}"}" \
+  "${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}"

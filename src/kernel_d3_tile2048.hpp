@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <vector>
 
@@ -42,8 +44,12 @@ struct D3ShardHeader {
 };
 
 inline uint16_t d3_f32_to_f16(float f) noexcept {
+#if N100_ARCH_X86_64
     const __m128i h = _mm_cvtps_ph(_mm_set_ss(f), _MM_FROUND_TO_NEAREST_INT);
     return static_cast<uint16_t>(_mm_extract_epi16(h, 0));
+#else
+    return f32_to_fp16_bits(f);
+#endif
 }
 
 struct D3FlatShard {
@@ -193,6 +199,7 @@ inline void execute_d3_shard_pdep64_gfni(
     const uint8_t *blob = flat_buf + off;
 
     #pragma omp parallel for schedule(static) num_threads(num_threads)
+#if N100_ARCH_X86_64
     for (int m = 0; m < M; m += 4) {
         const __m256i bit_sel = gfni_bit_sel_const();
         const __m256i shuf_A  = gfni_shuf_A_const();
@@ -254,6 +261,28 @@ inline void execute_d3_shard_pdep64_gfni(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    for (int m = 0; m < M; ++m) {
+        int32_t acc = 0;
+        for (int tr = 0; tr < tiles_per_row; ++tr) {
+            const uint8_t *t = blob + toff[m * tiles_per_row + tr];
+            const auto *mk = reinterpret_cast<const uint64_t *>(t);
+            const uint8_t *sg = t + 260;
+            uint64_t bp = 0;
+            const uint8_t *x_tile = x_u8 + static_cast<std::size_t>(tr) * 2048ULL;
+            for (int q = 0; q < 32; ++q) {
+                const uint64_t m64 = mk[q];
+                const uint32_t pop = static_cast<uint32_t>(__builtin_popcountll(m64));
+                const uint64_t raw = load_u64_unaligned(sg + (bp >> 3)) >> (bp & 7U);
+                bp += pop;
+                const uint64_t neg64 = portable_pdep_u64(raw, m64);
+                acc += portable_dot_ternary32(static_cast<uint32_t>(m64), static_cast<uint32_t>(neg64), x_tile + q * 64);
+                acc += portable_dot_ternary32(static_cast<uint32_t>(m64 >> 32), static_cast<uint32_t>(neg64 >> 32), x_tile + q * 64 + 32);
+            }
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 // ============================================================================
@@ -263,6 +292,7 @@ inline void execute_d3_shard_pdep64_gfni(
 // ============================================================================
 inline void execute_d3_shard_pure_simd_gfni(
     const uint8_t *flat_buf, const uint8_t *x_u8, int32_t *y, int num_threads) {
+#if N100_ARCH_X86_64
     D3ShardHeader shdr{};
     std::memcpy(&shdr, flat_buf, sizeof(shdr));
     const int M = static_cast<int>(shdr.M);
@@ -351,6 +381,9 @@ inline void execute_d3_shard_pure_simd_gfni(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    execute_d3_shard_pdep64_gfni(flat_buf, x_u8, y, num_threads);
+#endif
 }
 
 // ============================================================================

@@ -1,10 +1,13 @@
 #pragma once
 
 #include "memory_allocator.hpp"
+#include "platform_compat.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 
 namespace n100 {
@@ -22,6 +25,7 @@ namespace n100 {
 //   24 linear layers x 16 heads x (128 x 128) FP16 = 12.00 MiB total RAM!
 // ============================================================================
 
+#if N100_ARCH_X86_64
 inline float dn_hsum256_ps(__m256 v) noexcept {
     const __m128 lo = _mm256_castps256_ps128(v);
     const __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -30,6 +34,7 @@ inline float dn_hsum256_ps(__m256 v) noexcept {
     s = _mm_hadd_ps(s, s);
     return _mm_cvtss_f32(s);
 }
+#endif
 
 // Exact scalar FP32 reference for one head (DV x DK)
 inline void gated_deltanet2_head_ref_fp32(
@@ -72,6 +77,7 @@ inline void gated_deltanet2_head_avx2_fp32(
     const float * __restrict b_erase,
     const float * __restrict w_write,
     float * __restrict out) {
+#if N100_ARCH_X86_64
     constexpr int DV = 128;
     constexpr int DK = 128;
 
@@ -115,6 +121,9 @@ inline void gated_deltanet2_head_avx2_fp32(
         }
         out[i] = dn_hsum256_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3)));
     }
+#else
+    gated_deltanet2_head_ref_fp32(S, q, k, v, gamma, b_erase, w_write, out, 128, 128);
+#endif
 }
 
 // Fused AVX2 + FMA3 + F16C FP16-state kernel for one head (32.0 KiB per head -> 12.0 MiB for 24L x 16H!).
@@ -133,6 +142,7 @@ inline void gated_deltanet2_head_avx2_fp16(
     constexpr int DK = 128;
     alignas(32) float row_f32[DK]; // 512 bytes: stays 100% resident in L1D!
 
+#if N100_ARCH_X86_64
     for (int i = 0; i < DV; ++i) {
         uint16_t *row_h = S_fp16 + static_cast<std::size_t>(i) * DK;
 
@@ -184,6 +194,26 @@ inline void gated_deltanet2_head_avx2_fp16(
         }
         out[i] = dn_hsum256_ps(_mm256_add_ps(_mm256_add_ps(o0, o1), _mm256_add_ps(o2, o3)));
     }
+#else
+    for (int i = 0; i < DV; ++i) {
+        uint16_t *row_h = S_fp16 + static_cast<std::size_t>(i) * DK;
+        float raw_r = 0.0f;
+        for (int j = 0; j < DK; ++j) {
+            const float s = fp16_bits_to_f32(row_h[j]);
+            row_f32[j] = s;
+            raw_r += s * k[j];
+        }
+        const float gi = gamma[i];
+        const float delta_i = w_write[i] * v[i] - b_erase[i] * (gi * raw_r);
+        float o_i = 0.0f;
+        for (int j = 0; j < DK; ++j) {
+            const float s_new = gi * row_f32[j] + delta_i * k[j];
+            row_h[j] = f32_to_fp16_bits(s_new);
+            o_i += s_new * q[j];
+        }
+        out[i] = o_i;
+    }
+#endif
 }
 
 // Multi-layer, multi-head step for full 24-layer x 16-head model (384 heads)

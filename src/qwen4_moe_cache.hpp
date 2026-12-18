@@ -113,8 +113,7 @@ public:
                 hdr.layer_exp_off[l]   = hdr.experts_off + static_cast<uint64_t>(l) * hdr.layer_expert_stride;
             }
         }
-        direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-        if (direct_fd < 0) direct_fd = ::open(path.c_str(), O_RDONLY);
+        direct_fd = open_direct_readonly(path.c_str());
         return (direct_fd >= 0);
     }
 

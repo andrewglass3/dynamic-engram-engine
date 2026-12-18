@@ -31,7 +31,9 @@ public:
             throw std::bad_alloc();
         }
         if (use_hugepage && bytes >= 65536) {
+#ifdef MADV_HUGEPAGE
             madvise(ptr, alloc_bytes, MADV_HUGEPAGE);
+#endif
         }
         std::memset(ptr, 0, alloc_bytes);
         data_ = static_cast<T *>(ptr);

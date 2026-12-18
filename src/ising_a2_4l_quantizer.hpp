@@ -8,7 +8,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 #include <vector>
 
@@ -103,13 +105,18 @@ struct IsingCalibrationBlock {
                     for (int i = 0; i < 256; ++i) tile[i] = xg[i] * nrm;
                 }
 
-                // Rank-1 outer product H += (1/T) * tile * tile^T (AVX2)
+                // Rank-1 outer product H += (1/T) * tile * tile^T
                 for (int i = 0; i < 256; ++i) {
-                    const __m256 vi = _mm256_set1_ps(tile[i] * inv_t);
+                    const float ti = tile[i] * inv_t;
                     float *hi = th.H[i];
+#if N100_ARCH_X86_64
+                    const __m256 vi = _mm256_set1_ps(ti);
                     for (int j = 0; j < 256; j += 8) {
                         _mm256_store_ps(hi + j, _mm256_fmadd_ps(vi, _mm256_load_ps(tile + j), _mm256_load_ps(hi + j)));
                     }
+#else
+                    for (int j = 0; j < 256; ++j) hi[j] += ti * tile[j];
+#endif
                 }
             }
             finalize_tile(th, damp_ratio);
@@ -126,6 +133,7 @@ struct IsingQuantStats {
 
 namespace detail {
 
+#if N100_ARCH_X86_64
 static inline float hsum256_ising(__m256 v) noexcept {
     const __m128 hi = _mm256_extractf128_ps(v, 1);
     const __m128 lo = _mm256_castps256_ps128(v);
@@ -134,14 +142,21 @@ static inline float hsum256_ising(__m256 v) noexcept {
     const __m128 s3 = _mm_hadd_ps(s2, s2);
     return _mm_cvtss_f32(s3);
 }
+#endif
 
 static inline float dot256_aligned(const float *a, const float *b) noexcept {
+#if N100_ARCH_X86_64
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
     for (int i = 0; i < 256; i += 16) {
         s0 = _mm256_fmadd_ps(_mm256_load_ps(a + i),     _mm256_load_ps(b + i),     s0);
         s1 = _mm256_fmadd_ps(_mm256_load_ps(a + i + 8), _mm256_load_ps(b + i + 8), s1);
     }
     return hsum256_ising(_mm256_add_ps(s0, s1));
+#else
+    float s = 0.0f;
+    for (int i = 0; i < 256; ++i) s += a[i] * b[i];
+    return s;
+#endif
 }
 
 static inline void compute_hv256(const float H[256][256], const float *e, float *v) noexcept {
@@ -221,11 +236,15 @@ inline void optimize_tile256_ldlq_ising(
                 out_codes[j] = static_cast<uint8_t>(c_new);
                 q_vec[j] = q_new;
                 e[j] -= dw;
-                const __m256 vdw = _mm256_set1_ps(dw);
                 const float *hj = th.H[j];
+#if N100_ARCH_X86_64
+                const __m256 vdw = _mm256_set1_ps(dw);
                 for (int i = 0; i < 256; i += 8) {
                     _mm256_store_ps(v + i, _mm256_fnmadd_ps(vdw, _mm256_load_ps(hj + i), _mm256_load_ps(v + i)));
                 }
+#else
+                for (int i = 0; i < 256; ++i) v[i] -= dw * hj[i];
+#endif
                 local_flips++;
             }
         }
@@ -242,11 +261,18 @@ inline void optimize_tile256_ldlq_ising(
             if (a_new > 1e-12f && da != 0.0f) {
                 const double e_hq = static_cast<double>(dot256_aligned(e, hq));
                 if (static_cast<double>(da) * static_cast<double>(da) * q_hq - 2.0 * static_cast<double>(da) * e_hq < 0.0) {
+#if N100_ARCH_X86_64
                     const __m256 vda = _mm256_set1_ps(da);
                     for (int i = 0; i < 256; i += 8) {
                         _mm256_store_ps(e + i, _mm256_fnmadd_ps(vda, _mm256_load_ps(q_vec + i), _mm256_load_ps(e + i)));
                         _mm256_store_ps(v + i, _mm256_fnmadd_ps(vda, _mm256_load_ps(hq + i),    _mm256_load_ps(v + i)));
                     }
+#else
+                    for (int i = 0; i < 256; ++i) {
+                        e[i] -= da * q_vec[i];
+                        v[i] -= da * hq[i];
+                    }
+#endif
                     alpha = a_new;
                     alpha_f16 = a16_new;
                 }

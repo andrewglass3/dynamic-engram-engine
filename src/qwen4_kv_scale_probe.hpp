@@ -35,13 +35,13 @@ struct Qwen4KvScaleProbe {
         int8_t q[256]; uint16_t sc;
         q4_quantize_kv_head_i8(k, q, &sc, n);
         double eh = 0.0;
-        const float sh = _cvtsh_ss(sc);
+        const float sh = gguf_f16_to_f32(sc);
         for (int i = 0; i < n; ++i) { const double d = k[i] - q[i] * sh; eh += d * d; }
         double eb = 0.0;
         for (int b = 0; b < n / 32; ++b) {
             int8_t qb[32]; uint16_t scb;
             q4_quantize_kv_head_i8(k + b * 32, qb, &scb, 32);
-            const float sb = _cvtsh_ss(scb);
+            const float sb = gguf_f16_to_f32(scb);
             for (int i = 0; i < 32; ++i) { const double d = k[b * 32 + i] - qb[i] * sb; eb += d * d; }
         }
         sig += s; err_head += eh; err_blk += eb;

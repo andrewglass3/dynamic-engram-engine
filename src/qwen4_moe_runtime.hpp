@@ -25,7 +25,9 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <memory>
 #include <omp.h>
 #include <string>
@@ -1143,6 +1145,7 @@ struct Qwen4MoeRuntime {
                     const float alpha = ba_raw[DN_V_HEADS + vh];
                     const float sp = (alpha + L.ssm_dt_bias[vh] > 20.0f) ? (alpha + L.ssm_dt_bias[vh]) : std::log1p(std::exp(alpha + L.ssm_dt_bias[vh]));
                     const float decay = std::exp(L.ssm_a[vh] * sp);
+#if N100_ARCH_X86_64
                     const __m256 vdec = _mm256_set1_ps(decay);
                     alignas(32) float sr_f[DN_HDIM];
                     for (int r = 0; r < DN_HDIM; ++r) {
@@ -1163,6 +1166,26 @@ struct Qwen4MoeRuntime {
                         }
                         oh[r] = hsum256_ps_qk(mo);
                     }
+#else
+                    alignas(32) float sr_f[DN_HDIM];
+                    for (int r = 0; r < DN_HDIM; ++r) {
+                        uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
+                        float mkv = 0.0f;
+                        for (int c = 0; c < DN_HDIM; ++c) {
+                            const float sv = fp16_bits_to_f32(Sr[c]) * decay;
+                            sr_f[c] = sv;
+                            mkv += sv * kh[c];
+                        }
+                        const float delta = beta * (vh_p[r] - mkv);
+                        float mo = 0.0f;
+                        for (int c = 0; c < DN_HDIM; ++c) {
+                            const float sv = sr_f[c] + delta * kh[c];
+                            Sr[c] = f32_to_fp16_bits(sv);
+                            mo += sv * qh[c];
+                        }
+                        oh[r] = mo;
+                    }
+#endif
                     // Qwen4 exact gated norm: rms_norm(oh, ssm_norm) * sigmoid(z) (NOT silu!)
                     q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
                     for (int r = 0; r < DN_HDIM; ++r) oh[r] *= q4_sigmoid(zh[r]);
@@ -1269,9 +1292,13 @@ struct Qwen4MoeRuntime {
                         const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
                         q4_fmadd_i8_to_f32(sc[static_cast<std::size_t>(idx)] * inv_e, vc + hs * GQA_HDIM, vs[hs], oh, GQA_HDIM);
                     }
+#if N100_ARCH_X86_64
                     for (int d = 0; d < GQA_HDIM; d += 8) {
                         _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
                     }
+#else
+                    for (int d = 0; d < GQA_HDIM; ++d) oh[d] *= q4_sigmoid(gh[d]);
+#endif
                 }
 
                 if (calib_max) {
@@ -1834,7 +1861,11 @@ struct Qwen4MoeRuntime {
                                 acc8[j] = cw[0] * s0[idx] + cw[1] * s1[idx] + cw[2] * s2[idx] + cw[3] * cur;
                                 s0[idx] = s1[idx]; s1[idx] = s2[idx]; s2[idx] = cur;
                             }
+#if N100_ARCH_X86_64
                             _mm256_storeu_ps(qb + i, q4_silu_avx2(_mm256_load_ps(acc8)));
+#else
+                            for (int j = 0; j < 8; ++j) qb[i + j] = q4_silu(acc8[j]);
+#endif
                         }
                         float *sn = (b < MAX_SNAPS) ? cs_snaps[b] : nullptr;
                         if (sn) {
@@ -1881,6 +1912,7 @@ struct Qwen4MoeRuntime {
                     alignas(32) float sr_f[DN_HDIM];
                     for (int r = 0; r < DN_HDIM; ++r) {
                         uint16_t *Sr = S + static_cast<std::size_t>(r) * DN_HDIM;
+#if N100_ARCH_X86_64
                         for (int c = 0; c < DN_HDIM; c += 8) {
                             _mm256_store_ps(sr_f + c, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(Sr + c))));
                         }
@@ -1917,13 +1949,47 @@ struct Qwen4MoeRuntime {
                         for (int c = 0; c < DN_HDIM; c += 8) {
                             _mm_storeu_si128(reinterpret_cast<__m128i *>(Sr + c), _mm256_cvtps_ph(_mm256_load_ps(sr_f + c), _MM_FROUND_TO_NEAREST_INT));
                         }
+#else
+                        for (int c = 0; c < DN_HDIM; ++c) sr_f[c] = fp16_bits_to_f32(Sr[c]);
+                        for (int b = 0; b < B; ++b) {
+                            const float dec = decay_b[b][vh];
+                            const float *kh = kh_b[b];
+                            const float *qh = qh_b[b];
+                            float mkv = 0.0f;
+                            for (int c = 0; c < DN_HDIM; ++c) {
+                                sr_f[c] *= dec;
+                                mkv += sr_f[c] * kh[c];
+                            }
+                            const float delta = beta_b[b][vh] * (vh_b[b][r] - mkv);
+                            float mo = 0.0f;
+                            uint16_t *Sr_snap = (b < MAX_SNAPS && S_snaps[b]) ? (S_snaps[b] + static_cast<std::size_t>(r) * DN_HDIM) : nullptr;
+                            if (Sr_snap) {
+                                for (int c = 0; c < DN_HDIM; ++c) {
+                                    sr_f[c] += delta * kh[c];
+                                    Sr_snap[c] = f32_to_fp16_bits(sr_f[c]);
+                                    mo += sr_f[c] * qh[c];
+                                }
+                            } else {
+                                for (int c = 0; c < DN_HDIM; ++c) {
+                                    sr_f[c] += delta * kh[c];
+                                    mo += sr_f[c] * qh[c];
+                                }
+                            }
+                            oh_b[b][r] = mo;
+                        }
+                        for (int c = 0; c < DN_HDIM; ++c) Sr[c] = f32_to_fp16_bits(sr_f[c]);
+#endif
                     }
                     for (int b = 0; b < B; ++b) {
                         const float *zh = b_z[b] + vh * DN_HDIM;
                         q4_rms_norm_vec(oh_b[b], L.ssm_norm.data(), oh_b[b], DN_HDIM, rms_eps);
+#if N100_ARCH_X86_64
                         for (int r = 0; r < DN_HDIM; r += 8) {
                             _mm256_storeu_ps(oh_b[b] + r, _mm256_mul_ps(_mm256_loadu_ps(oh_b[b] + r), q4_sigmoid_avx2(_mm256_loadu_ps(zh + r))));
                         }
+#else
+                        for (int r = 0; r < DN_HDIM; ++r) oh_b[b][r] *= q4_sigmoid(zh[r]);
+#endif
                     }
                 }
                 if (profile_dense) { const double t1 = now_ms(); st.dense_dn_rec_ms += (t1 - tp_s); tp_s = t1; }
@@ -2048,9 +2114,13 @@ struct Qwen4MoeRuntime {
                             const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
                             q4_fmadd_i8_to_f32(sc[static_cast<std::size_t>(idx)] * inv_e, vc + hs * GQA_HDIM, vs[hs], oh, GQA_HDIM);
                         }
+#if N100_ARCH_X86_64
                         for (int d = 0; d < GQA_HDIM; d += 8) {
                             _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
                         }
+#else
+                        for (int d = 0; d < GQA_HDIM; ++d) oh[d] *= q4_sigmoid(gh[d]);
+#endif
                     }
                 }
                 if (profile_dense) { const double t1 = now_ms(); st.dense_qsa_ms += (t1 - tp_s); tp_s = t1; }
@@ -2644,6 +2714,7 @@ struct Qwen4MoeRuntime {
                     const int qkh = vh % DN_QK_HEADS;
                     uint16_t *S = S_layer + static_cast<std::size_t>(vh) * 16384ULL;
                     alignas(32) float S_loc[16384];
+#if N100_ARCH_X86_64
                     for (int i = 0; i < 16384; i += 8) {
                         _mm256_store_ps(S_loc + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(S + i))));
                     }
@@ -2684,6 +2755,40 @@ struct Qwen4MoeRuntime {
                     for (int i = 0; i < 16384; i += 8) {
                         _mm_storeu_si128(reinterpret_cast<__m128i *>(S + i), _mm256_cvtps_ph(_mm256_load_ps(S_loc + i), _MM_FROUND_TO_NEAREST_INT));
                     }
+#else
+                    for (int i = 0; i < 16384; ++i) S_loc[i] = fp16_bits_to_f32(S[i]);
+                    for (int b = 0; b < B; ++b) {
+                        const float *qb = qkv_conv.data() + static_cast<std::size_t>(b) * 8192ULL;
+                        const float *qh = qb + qkh * DN_HDIM;
+                        const float *kh = qb + 2048 + qkh * DN_HDIM;
+                        const float *vh_p = qb + 4096 + vh * DN_HDIM;
+                        const float *zh = gpu_z + static_cast<std::size_t>(b) * 4096ULL + vh * DN_HDIM;
+                        float *oh = DN_OUT.data() + static_cast<std::size_t>(b) * 4096ULL + vh * DN_HDIM;
+                        const float *ba = ba_all.data() + static_cast<std::size_t>(b) * 64ULL;
+                        const float beta  = q4_sigmoid(ba[vh]);
+                        const float alpha = ba[DN_V_HEADS + vh];
+                        const float sp = (alpha + L.ssm_dt_bias[vh] > 20.0f) ? (alpha + L.ssm_dt_bias[vh]) : std::log1p(std::exp(alpha + L.ssm_dt_bias[vh]));
+                        const float decay = std::exp(L.ssm_a[vh] * sp);
+                        for (int r = 0; r < DN_HDIM; ++r) {
+                            float *Sr = S_loc + static_cast<std::size_t>(r) * DN_HDIM;
+                            float mkv = 0.0f;
+                            for (int c = 0; c < DN_HDIM; ++c) {
+                                Sr[c] *= decay;
+                                mkv += Sr[c] * kh[c];
+                            }
+                            const float delta = beta * (vh_p[r] - mkv);
+                            float mo = 0.0f;
+                            for (int c = 0; c < DN_HDIM; ++c) {
+                                Sr[c] += delta * kh[c];
+                                mo += Sr[c] * qh[c];
+                            }
+                            oh[r] = mo;
+                        }
+                        q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
+                        for (int r = 0; r < DN_HDIM; ++r) oh[r] *= q4_sigmoid(zh[r]);
+                    }
+                    for (int i = 0; i < 16384; ++i) S[i] = f32_to_fp16_bits(S_loc[i]);
+#endif
                 }
 
                 // iGPU Submit #2: ssm_out [2048x4096] across all B tokens!

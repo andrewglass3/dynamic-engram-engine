@@ -1,14 +1,18 @@
 #pragma once
 
 #include "memory_allocator.hpp"
+#include "platform_compat.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 
 namespace n100 {
 
+#if N100_ARCH_X86_64
 inline int32_t hsum256_epi32(__m256i v) noexcept {
     const __m128i lo = _mm256_castsi256_si128(v);
     const __m128i hi = _mm256_extracti128_si256(v, 1);
@@ -17,6 +21,7 @@ inline int32_t hsum256_epi32(__m256i v) noexcept {
     s = _mm_hadd_epi32(s, s);
     return _mm_cvtsi128_si32(s);
 }
+#endif
 
 // Shift signed int8 x -> uint8 u = x + 128 for vpdpbusd (u8 * s8 -> s32).
 inline AlignedBuffer<uint8_t> prepare_vnni_activations(const int8_t *x, int K) {
@@ -65,6 +70,7 @@ inline void gemv_vnni_w8a8(
     const int8_t *w_base = W.data.data();
     const int32_t *bias = W.row_sum_128.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; m += 4) {
         const int8_t *r0 = w_base + static_cast<std::size_t>(m + 0) * static_cast<std::size_t>(K);
@@ -89,6 +95,15 @@ inline void gemv_vnni_w8a8(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int m = 0; m < M; ++m) {
+        const int8_t *r = w_base + static_cast<std::size_t>(m) * static_cast<std::size_t>(K);
+        int32_t acc = 0;
+        for (int k = 0; k < K; ++k) acc += static_cast<int32_t>(x_u8[k]) * static_cast<int32_t>(r[k]);
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 // ============================================================================
@@ -143,6 +158,7 @@ inline void gemv_vnni_w2a8(
     const uint8_t *w_base = W.data.data();
     const int32_t *bias = W.row_sum_128.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int m = 0; m < M; m += 4) {
         const uint8_t *r0 = w_base + static_cast<std::size_t>(m + 0) * row_bytes;
@@ -188,6 +204,24 @@ inline void gemv_vnni_w2a8(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int m = 0; m < M; ++m) {
+        const uint8_t *rp = w_base + static_cast<std::size_t>(m) * row_bytes;
+        int32_t acc = 0;
+        for (int k = 0; k < K; k += 128) {
+            const uint8_t *bp = rp + (k / 4);
+            for (int j = 0; j < 32; ++j) {
+                const uint8_t p = bp[j];
+                acc += static_cast<int32_t>(x_u8[k + j +  0]) * (static_cast<int32_t>(p & 3U) - 1);
+                acc += static_cast<int32_t>(x_u8[k + j + 32]) * (static_cast<int32_t>((p >> 2) & 3U) - 1);
+                acc += static_cast<int32_t>(x_u8[k + j + 64]) * (static_cast<int32_t>((p >> 4) & 3U) - 1);
+                acc += static_cast<int32_t>(x_u8[k + j + 96]) * (static_cast<int32_t>((p >> 6) & 3U) - 1);
+            }
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 } // namespace n100

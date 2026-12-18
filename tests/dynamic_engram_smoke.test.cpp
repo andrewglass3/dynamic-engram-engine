@@ -24,6 +24,9 @@
 using namespace n100;
 
 static double read_self_vmrss_mib() {
+#if defined(__APPLE__)
+    return n100::platform_vmrss_mib();
+#else
     std::ifstream f("/proc/self/status");
     std::string line;
     while (std::getline(f, line)) {
@@ -33,6 +36,7 @@ static double read_self_vmrss_mib() {
         }
     }
     return 0.0;
+#endif
 }
 
 // Reversible whitespace-preserving tokenizer for self-contained unit testing (no 24 GB GGUF needed)

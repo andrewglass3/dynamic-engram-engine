@@ -13,7 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <limits>
 #include <omp.h>
 #include <vector>
@@ -137,6 +139,7 @@ inline TropicalHeadIndexD256 build_tropical_index_d256(
         const int t0 = b * block_size;
         for (int t = 0; t < block_size; ++t) {
             const uint16_t *kp = k_fp16 + static_cast<std::size_t>(t0 + t) * 256ULL;
+#if N100_ARCH_X86_64
             for (int c = 0; c < 256; c += 8) {
                 _mm256_storeu_ps(tmp, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c))));
                 for (int j = 0; j < 8; ++j) {
@@ -144,6 +147,14 @@ inline TropicalHeadIndexD256 build_tropical_index_d256(
                     if (tmp[j] > kmax[c + j]) kmax[c + j] = tmp[j];
                 }
             }
+#else
+            (void)tmp;
+            for (int c = 0; c < 256; ++c) {
+                const float v = fp16_bits_to_f32(kp[c]);
+                if (v < kmin[c]) kmin[c] = v;
+                if (v > kmax[c]) kmax[c] = v;
+            }
+#endif
         }
         float lo = kmin[0], hi = kmax[0];
         for (int c = 1; c < 256; ++c) {
@@ -201,6 +212,7 @@ inline TropicalQuerySplitI8_D256 prepare_tropical_query_d256(const float *q) {
 inline void score_tropical_vnni_d256(
     const TropicalHeadIndexD256 &idx, const TropicalQuerySplitI8_D256 &qs, float *out_scores) {
     const int nb = idx.num_blocks;
+#if N100_ARCH_X86_64
     const __m256i m0f = _mm256_set1_epi8(0x0F);
 
     for (int b = 0; b < nb; ++b) {
@@ -225,6 +237,17 @@ inline void score_tropical_vnni_d256(
         const int32_t dot = hsum256_epi32(_mm256_add_epi32(acc0, acc1));
         out_scores[b] = pg.lo * qs.q_sum + pg.scale * qs.q_scale * static_cast<float>(dot);
     }
+#else
+    for (int b = 0; b < nb; ++b) {
+        const TropicalPageInt4_D256 &pg = idx.pages[static_cast<std::size_t>(b)];
+        int32_t dot = 0;
+        for (int c = 0; c < 256; ++c) {
+            dot += static_cast<int32_t>(pg.bounds[c] >> 4)    * static_cast<int32_t>(qs.q_pos[c]);
+            dot += static_cast<int32_t>(pg.bounds[c] & 0x0FU) * static_cast<int32_t>(qs.q_neg[c]);
+        }
+        out_scores[b] = pg.lo * qs.q_sum + pg.scale * qs.q_scale * static_cast<float>(dot);
+    }
+#endif
 }
 
 // Sparse FP16 GQA attention for head_dim = 256 over selected top-K blocks
@@ -241,12 +264,18 @@ inline void attention_fp16_blocks_d256_avx2(
         const int t0 = block_ids[bi] * block_size;
         for (int t = 0; t < block_size; ++t) {
             const uint16_t *kp = k_fp16 + static_cast<std::size_t>(t0 + t) * 256ULL;
+#if N100_ARCH_X86_64
             __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
             for (int c = 0; c < 256; c += 16) {
                 a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + c),     _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c))),     a0);
                 a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + c + 8), _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(kp + c + 8))), a1);
             }
             const float l = dn_hsum256_ps(_mm256_add_ps(a0, a1)) * inv_sqrt_d;
+#else
+            float acc = 0.0f;
+            for (int c = 0; c < 256; ++c) acc += q[c] * fp16_bits_to_f32(kp[c]);
+            const float l = acc * inv_sqrt_d;
+#endif
             logits[static_cast<std::size_t>(pos++)] = l;
             if (l > max_l) max_l = l;
         }
@@ -265,12 +294,16 @@ inline void attention_fp16_blocks_d256_avx2(
         for (int t = 0; t < block_size; ++t) {
             const float w = logits[static_cast<std::size_t>(pos++)] * inv_sum;
             if (w < 1e-7f) continue;
-            const __m256 vw = _mm256_set1_ps(w);
             const uint16_t *vp = v_fp16 + static_cast<std::size_t>(t0 + t) * 256ULL;
+#if N100_ARCH_X86_64
+            const __m256 vw = _mm256_set1_ps(w);
             for (int c = 0; c < 256; c += 8) {
                 const __m256 vv = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i *>(vp + c)));
                 _mm256_storeu_ps(out_vec + c, _mm256_fmadd_ps(vw, vv, _mm256_loadu_ps(out_vec + c)));
             }
+#else
+            for (int c = 0; c < 256; ++c) out_vec[c] += w * fp16_bits_to_f32(vp[c]);
+#endif
         }
     }
 }
@@ -378,6 +411,7 @@ inline void execute_d3_shard_pdep64_gfni_4x512(
     const uint8_t *blob = flat_buf + off;
 
     #pragma omp parallel for schedule(static) num_threads(num_threads) if (num_threads > 1)
+#if N100_ARCH_X86_64
     for (int m = 0; m < M_tiles; m += 4) {
         const __m256i bit_sel = gfni_bit_sel_const();
         const __m256i shuf_A  = gfni_shuf_A_const();
@@ -440,10 +474,34 @@ inline void execute_d3_shard_pdep64_gfni_4x512(
             y_4m[r3] = hsum256_epi32(a3) - row_bias_4m[r3];
         }
     }
+#else
+    for (int m = 0; m < M_tiles; ++m) {
+        const uint8_t *t = blob + toff[m];
+        const auto *mk = reinterpret_cast<const uint64_t *>(t);
+        const uint8_t *sg = t + 260;
+        uint64_t bp = 0;
+        for (int sub = 0; sub < 4; ++sub) {
+            int32_t acc = 0;
+            const int q_base = sub * 8;
+            for (int ql = 0; ql < 8; ++ql) {
+                const uint64_t m64 = mk[q_base + ql];
+                const uint32_t pop = static_cast<uint32_t>(__builtin_popcountll(m64));
+                const uint64_t raw = load_u64_unaligned(sg + (bp >> 3)) >> (bp & 7U);
+                bp += pop;
+                const uint64_t neg64 = portable_pdep_u64(raw, m64);
+                acc += portable_dot_ternary32(static_cast<uint32_t>(m64), static_cast<uint32_t>(neg64), x_u8_512 + ql * 64);
+                acc += portable_dot_ternary32(static_cast<uint32_t>(m64 >> 32), static_cast<uint32_t>(neg64 >> 32), x_u8_512 + ql * 64 + 32);
+            }
+            const int r = m * 4 + sub;
+            y_4m[r] = acc - row_bias_4m[r];
+        }
+    }
+#endif
 }
 
 // Fast AVX2 RMSNorm & SwiGLU helpers
 inline void qwen35_rmsnorm_avx2(const float *x, const float *gamma, float *y, int n, float eps = 1e-6f) {
+#if N100_ARCH_X86_64
     __m256 sum_sq = _mm256_setzero_ps();
     for (int i = 0; i < n; i += 8) {
         const __m256 v = _mm256_loadu_ps(x + i);
@@ -455,6 +513,12 @@ inline void qwen35_rmsnorm_avx2(const float *x, const float *gamma, float *y, in
         const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x + i), vi);
         _mm256_storeu_ps(y + i, _mm256_mul_ps(v, _mm256_loadu_ps(gamma + i)));
     }
+#else
+    float sum_sq = 0.0f;
+    for (int i = 0; i < n; ++i) sum_sq += x[i] * x[i];
+    const float inv_rms = 1.0f / std::sqrt(sum_sq / static_cast<float>(n) + eps);
+    for (int i = 0; i < n; ++i) y[i] = x[i] * inv_rms * gamma[i];
+#endif
 }
 
 // Executes a complete, bit-exact Qwen3.5 SwiGLU cold expert:
@@ -499,11 +563,15 @@ inline void execute_qwen35_cold_expert_inplace(
     execute_d3_shard_pdep64_gfni_4x512(dn_ptr, dn_bias, mid_u8_512, dn_out, num_threads);
 
     const float out_scale = router_weight * hdr.scale_dn * (max_a / 127.0f);
+#if N100_ARCH_X86_64
     const __m256 vsc = _mm256_set1_ps(out_scale);
     for (int i = 0; i < 2048; i += 8) {
         const __m256 dv = _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i *>(dn_out + i)));
         _mm256_storeu_ps(out_2048 + i, _mm256_fmadd_ps(dv, vsc, _mm256_loadu_ps(out_2048 + i)));
     }
+#else
+    for (int i = 0; i < 2048; ++i) out_2048[i] += static_cast<float>(dn_out[i]) * out_scale;
+#endif
 }
 
 } // namespace n100

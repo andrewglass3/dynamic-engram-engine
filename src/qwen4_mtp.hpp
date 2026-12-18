@@ -390,9 +390,13 @@ struct Qwen4MtpHead {
                     const std::size_t hs = static_cast<std::size_t>(t) * GQA_KV_HEADS + static_cast<std::size_t>(kvh);
                     q4_fmadd_i8_to_f32(sc[static_cast<std::size_t>(idx)] * inv_e, vc + hs * GQA_HDIM, vs[hs], oh, GQA_HDIM);
                 }
+#if N100_ARCH_X86_64
                 for (int d = 0; d < GQA_HDIM; d += 8) {
                     _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
                 }
+#else
+                for (int d = 0; d < GQA_HDIM; ++d) oh[d] *= q4_sigmoid(gh[d]);
+#endif
             }
         }
         const float *paoin[4] = {attn_o_in[0], attn_o_in[1], attn_o_in[2], attn_o_in[3]};

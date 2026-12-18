@@ -1,10 +1,13 @@
 #pragma once
 
 #include "memory_allocator.hpp"
+#include "platform_compat.hpp"
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#if N100_ARCH_X86_64
 #include <immintrin.h>
+#endif
 #include <omp.h>
 
 namespace n100 {
@@ -101,6 +104,7 @@ inline void gemv_binary_plane_l1_lut16(
     const uint8_t *w_base = W.data.data();
     const uint8_t *lut_base = lut.table.data();
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int rb = 0; rb < num_row_blks; ++rb) {
         const uint8_t *w_ptr = w_base + static_cast<std::size_t>(rb) * static_cast<std::size_t>(num_pairs) * 32ULL;
@@ -152,6 +156,27 @@ inline void gemv_binary_plane_l1_lut16(
         _mm256_storeu_si256(reinterpret_cast<__m256i *>(y + rb * 16),     acc32_07);
         _mm256_storeu_si256(reinterpret_cast<__m256i *>(y + rb * 16 + 8), acc32_815);
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int rb = 0; rb < num_row_blks; ++rb) {
+        const uint8_t *w_ptr = w_base + static_cast<std::size_t>(rb) * static_cast<std::size_t>(num_pairs) * 32ULL;
+        int32_t acc[16]{};
+        for (int p = 0; p < num_pairs; ++p) {
+            const uint8_t *lp = lut_base + static_cast<std::size_t>(p) * 64ULL;
+            const uint8_t *l_lo = lp, *l_hi = lp + 32;
+            const uint8_t *wp = w_ptr + static_cast<std::size_t>(p) * 32ULL;
+            auto lut_val = [](const uint8_t *lo, const uint8_t *hi, int idx) noexcept -> int32_t {
+                return static_cast<int16_t>(static_cast<uint16_t>(lo[idx]) | (static_cast<uint16_t>(hi[idx]) << 8));
+            };
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t w0 = wp[r], w1 = wp[16 + r];
+                acc[r] += lut_val(l_lo, l_hi, w0 & 0x0FU) - lut_val(l_lo, l_hi, w0 >> 4)
+                        + lut_val(l_lo + 16, l_hi + 16, w1 & 0x0FU) - lut_val(l_lo + 16, l_hi + 16, w1 >> 4);
+            }
+        }
+        std::memcpy(y + rb * 16, acc, 16 * sizeof(int32_t));
+    }
+#endif
 }
 
 // ============================================================================
@@ -161,6 +186,7 @@ inline void gemv_binary_plane_l1_lut16(
 // ============================================================================
 inline void gemv_binary_plane_l1_lut16_tiled(
     const BinaryPlaneWeights &W, const BinaryPlaneLut16 &lut, int32_t *y, int num_threads) {
+#if N100_ARCH_X86_64
     const int num_row_blks = W.M / 16;
     const int num_pairs = W.K / 8;
     const uint8_t *w_base = W.data.data();
@@ -239,6 +265,9 @@ inline void gemv_binary_plane_l1_lut16_tiled(
             }
         }
     }
+#else
+    gemv_binary_plane_l1_lut16(W, lut, y, num_threads);
+#endif
 }
 
 // ============================================================================
@@ -289,6 +318,7 @@ inline void gemv_binary_plane_l1_lut8(
     const uint8_t *w_base = W.data.data();
     const uint8_t *lut_base = lut.table.data();
 
+#if N100_ARCH_X86_64
     // Process 2 row-blocks (32 rows) per thread step to reuse each 32-byte LUT load 2x.
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int rb = 0; rb < num_row_blks; rb += 2) {
@@ -340,6 +370,23 @@ inline void gemv_binary_plane_l1_lut8(
             _mm256_storeu_si256(reinterpret_cast<__m256i *>(y + (rb + 1) * 16 + 8), a32_11);
         }
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int rb = 0; rb < num_row_blks; ++rb) {
+        const uint8_t *w_ptr = w_base + static_cast<std::size_t>(rb) * static_cast<std::size_t>(num_pairs) * 32ULL;
+        int32_t acc[16]{};
+        for (int p = 0; p < num_pairs; ++p) {
+            const uint8_t *lp = lut_base + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp = w_ptr + static_cast<std::size_t>(p) * 32ULL;
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t w0 = wp[r], w1 = wp[16 + r];
+                acc[r] += static_cast<int32_t>(lp[w0 & 0x0FU]) - static_cast<int32_t>(lp[w0 >> 4])
+                        + static_cast<int32_t>(lp[16 + (w1 & 0x0FU)]) - static_cast<int32_t>(lp[16 + (w1 >> 4)]);
+            }
+        }
+        std::memcpy(y + rb * 16, acc, 16 * sizeof(int32_t));
+    }
+#endif
 }
 
 // ============================================================================
@@ -396,6 +443,7 @@ inline void gemv_binary_plane_4level_l1_lut8_raw(
     const uint8_t *lut_base = lut.table.data();
     const int32_t total_bias = 192 * K + 3 * x_sum;
 
+#if N100_ARCH_X86_64
     #pragma omp parallel for schedule(static) num_threads(num_threads)
     for (int rb = 0; rb < num_row_blks; rb += 2) {
         const bool has_second = (rb + 1) < num_row_blks;
@@ -453,6 +501,23 @@ inline void gemv_binary_plane_4level_l1_lut8_raw(
             _mm256_storeu_si256(reinterpret_cast<__m256i *>(y + (rb + 1) * 16 + 8), a32_11);
         }
     }
+#else
+    #pragma omp parallel for schedule(static) num_threads(num_threads)
+    for (int rb = 0; rb < num_row_blks; ++rb) {
+        const uint8_t *w_ptr = w_base + static_cast<std::size_t>(rb) * static_cast<std::size_t>(num_pairs) * 32ULL;
+        int32_t acc[16]{};
+        for (int p = 0; p < num_pairs; ++p) {
+            const uint8_t *lp = lut_base + static_cast<std::size_t>(p) * 32ULL;
+            const uint8_t *wp = w_ptr + static_cast<std::size_t>(p) * 32ULL;
+            for (int r = 0; r < 16; ++r) {
+                const uint8_t w0 = wp[r], w1 = wp[16 + r];
+                acc[r] += static_cast<int32_t>(lp[w0 & 0x0FU]) + 2 * static_cast<int32_t>(lp[w0 >> 4])
+                        + static_cast<int32_t>(lp[16 + (w1 & 0x0FU)]) + 2 * static_cast<int32_t>(lp[16 + (w1 >> 4)]);
+            }
+        }
+        for (int r = 0; r < 16; ++r) y[rb * 16 + r] = (acc[r] << 1) - total_bias;
+    }
+#endif
 }
 
 inline void gemv_binary_plane_4level_l1_lut8(

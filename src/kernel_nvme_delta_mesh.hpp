@@ -3,6 +3,7 @@
 #include "kernel_binary_plane_l1_lut.hpp"
 #include "kernel_tans_gfni.hpp"
 #include "memory_allocator.hpp"
+#include "platform_compat.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -13,12 +14,14 @@
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __linux__
 #include <linux/io_uring.h>
+#include <sys/syscall.h>
+#endif
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
-#include <sys/syscall.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -80,6 +83,7 @@ public:
         wait_batch();
         if (reqs.empty()) return;
         if (using_io_uring) {
+#ifdef __linux__
             if (reqs.size() <= sq_entries_) {
                 const unsigned smask = *sq_mask_;
                 unsigned tail = *sq_tail_;
@@ -113,6 +117,7 @@ public:
                 uring_thread_ = std::thread([this, reqs]() { run_uring_batch(reqs); });
                 uring_active_ = true;
             }
+#endif
         } else {
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -127,6 +132,7 @@ public:
 
     void wait_batch() {
         if (using_io_uring) {
+#ifdef __linux__
             while (uring_pending_ > 0) {
                 unsigned head = *cq_head_;
                 const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
@@ -144,6 +150,7 @@ public:
                 if (uring_thread_.joinable()) uring_thread_.join();
                 uring_active_ = false;
             }
+#endif
         } else {
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, [this]() { return active_workers_ == 0; });
@@ -151,6 +158,7 @@ public:
     }
 
 private:
+#ifdef __linux__
     bool init_io_uring(unsigned entries) {
         if (entries < 8) entries = 8;
         struct io_uring_params p{};
@@ -228,6 +236,10 @@ private:
             __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
         }
     }
+#else
+    bool init_io_uring(unsigned) noexcept { return false; }
+    void destroy_io_uring() noexcept {}
+#endif
 
     void worker_loop() {
         uint64_t seen_gen = 0;
@@ -256,6 +268,7 @@ private:
 
     int fd_ = -1;
     int qd_ = 6;
+#ifdef __linux__
     // io_uring state
     int ring_fd_ = -1;
     void *sq_ptr_ = nullptr, *cq_ptr_ = nullptr;
@@ -268,6 +281,7 @@ private:
     bool uring_active_ = false;
     unsigned sq_entries_ = 0;
     std::size_t uring_pending_ = 0;
+#endif
     // multi-QD pread pool state
     std::vector<std::thread> workers_;
     std::mutex mu_;
@@ -353,6 +367,7 @@ inline void execute_d2_shard_inplace(
     const uint8_t *s_base = flat_buf + off;
 
     #pragma omp parallel for schedule(static) num_threads(num_threads)
+#if N100_ARCH_X86_64
     for (int m = 0; m < M; m += 4) {
         const uint8_t *mr0 = m_base + m_off[m + 0], *mr1 = m_base + m_off[m + 1];
         const uint8_t *mr2 = m_base + m_off[m + 2], *mr3 = m_base + m_off[m + 3];
@@ -404,6 +419,32 @@ inline void execute_d2_shard_inplace(
         y[m + 2] = hsum256_epi32(a2) - bias[m + 2];
         y[m + 3] = hsum256_epi32(a3) - bias[m + 3];
     }
+#else
+    for (int m = 0; m < M; ++m) {
+        const uint8_t *mr = m_base + m_off[m];
+        const uint8_t *sr = s_base + s_off[m];
+        uint32_t st = init_st[m];
+        uint64_t mbp = 0, sbp = 0;
+        int32_t acc = 0;
+        for (int c = 0; c < chunks; ++c) {
+            uint32_t mask32 = 0;
+            for (int n = 0; n < 8; ++n) {
+                const TansDecEntry e = dec[st];
+                const uint64_t raw = load_u64_unaligned(mr + (mbp >> 3)) >> (mbp & 7U);
+                const uint32_t bits = static_cast<uint32_t>(portable_bzhi_u64(raw, e.nb_bits));
+                mbp += e.nb_bits;
+                st = static_cast<uint32_t>(e.base_state) + bits;
+                mask32 |= static_cast<uint32_t>(e.sym) << (n * 4);
+            }
+            const uint32_t pop = static_cast<uint32_t>(__builtin_popcount(mask32));
+            const uint64_t sraw = load_u64_unaligned(sr + (sbp >> 3)) >> (sbp & 7U);
+            sbp += pop;
+            const uint32_t minus32 = portable_pdep_u32(static_cast<uint32_t>(sraw), mask32);
+            acc += portable_dot_ternary32(mask32, minus32, x_u8 + c * 32);
+        }
+        y[m] = acc - bias[m];
+    }
+#endif
 }
 
 // RAII NVMe O_DIRECT Expert Store file (always cleans up /tmp file on exit!)
@@ -428,13 +469,13 @@ public:
             }
         }
         fsync(wfd);
-        posix_fadvise(wfd, 0, static_cast<off_t>(record_bytes * static_cast<std::size_t>(count)), POSIX_FADV_DONTNEED);
+        advise_dontneed(wfd, 0, static_cast<off_t>(record_bytes * static_cast<std::size_t>(count)));
         close(wfd);
 
-        fd = open(path.c_str(), O_RDONLY | O_DIRECT);
+        fd = open_direct_readonly(path.c_str());
         if (fd < 0) {
             unlink(path.c_str());
-            throw std::runtime_error("open O_DIRECT failed on NVMe store file");
+            throw std::runtime_error("open direct failed on NVMe store file");
         }
     }
 

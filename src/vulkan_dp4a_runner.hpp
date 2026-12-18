@@ -458,8 +458,12 @@ private:
     }
 
     void init() {
+#if defined(__APPLE__)
+        throw std::runtime_error("Intel UHD Xe-LP Vulkan DP4A prefill is not supported on macOS (CPU path will be used)");
+#else
         lib_ = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
         if (!lib_) throw std::runtime_error("Cannot dlopen libvulkan.so.1");
+#endif
         auto get_iproc = reinterpret_cast<void *(*)(vk::VkInstance, const char *)>(dlsym(lib_, "vkGetInstanceProcAddr"));
 
         auto vkCreateInstance = reinterpret_cast<vk::VkResult (*)(const vk::VkInstanceCreateInfo *, const void *, vk::VkInstance *)>(get_iproc(nullptr, "vkCreateInstance"));

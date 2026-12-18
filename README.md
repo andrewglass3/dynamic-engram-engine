@@ -66,7 +66,9 @@ Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BE
 
 ## Requirements
 
-- **OS:** Linux (`x86_64`, kernel with `linux/io_uring.h` — included in standard `linux-libc-dev`)
+> **macOS (Apple Silicon):** See the dedicated [MACOS.md](MACOS.md) setup and M1/M2/M3/M4 tuning guide.
+
+- **OS:** Linux (`x86_64`, kernel with `linux/io_uring.h` — included in standard `linux-libc-dev`) or macOS (`arm64` Apple Silicon with Homebrew `cmake` + `libomp`)
 - **CPU:** `AVX2`, `FMA3`, `AVX-VNNI`, `F16C` (e.g. Intel N95/N97/N100/N150/N200/i3-N305, Intel 12th gen+, or AMD Zen 5+; `CMakeLists.txt` compiles with `-march=gracemont`)
 - **RAM:** 16 GB recommended (~6.5–7.5 GiB `VmRSS` depending on `--hot-experts` and MTP/SAM mode)
 - **Disk:** ~54 GB free on a fast NVMe SSD (~23 GB GGUF + ~21 GB Engram + ~10 GB tiered v2 cache)

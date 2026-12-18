@@ -341,8 +341,7 @@ public:
         }
         f.close();
 
-        direct_fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
-        if (direct_fd < 0) direct_fd = ::open(path.c_str(), O_RDONLY);
+        direct_fd = open_direct_readonly(path.c_str());
         if (direct_fd < 0) {
             if (err_out) *err_out = "Cannot open O_DIRECT fd: " + path;
             return false;
