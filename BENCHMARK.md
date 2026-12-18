@@ -21,6 +21,7 @@ Continuous multi-turn load using `--no-mtp --no-suffix --hot-experts 152 --max-s
 | `4T_SPIN10K` (`SPIN=10000`, no bind) | 6.18 / 9.02 / 6.94 / 6.75 / 5.77 | 6.93 | 6.49 | 5.77 | 287 s | 77.0°C\* / 81.7°C / 95.0°C | 230 s | 2176 MHz (699) | 38.1 ms/t | 0 MiB |
 
 ### Caveats
+- **Non-stock / inconsistent cooling:** Because the unit frequently throttled under repeated benchmarks, an external small 5 V fan placed on top of the open mini-PC (with the top lid removed) was used during parts of testing. Temperature and sustained frequency readings above are therefore **not** strictly controlled stock-enclosure measurements and should be treated as relative / indicative only.
 - **\*Warmer starting temperature:** `3T_PASSIVE_BIND` and `4T_SPIN10K` started at `77.0°C` (warm chassis/heatsink from the prior run) compared to `55.0°C` for `4T_PASSIVE`, which partly accounts for their higher mean temperature and longer time above `72°C`.
 - **No profile stays `<72°C` under continuous load:** Even `4T_PASSIVE` starting from `55.0°C` reached `91.0°C` with EC/DPTF frequency cycling (`935–2900 MHz`).
 - **Why `4T_PASSIVE` was chosen:** `4T_SPIN10K` suffers severe OpenMP barrier spin convoying on 4 cores (`hc` jumped to `36.5–38.1 ms/t`). `4T_PASSIVE` delivered the highest mean (`7.28 tok/s`), highest steady-state (`7.70 tok/s`), highest minimum (`6.18 tok/s`), lowest `hc` (`16.7 ms/t`), and `0 MiB` process swap (`VmRSS` `6.96–6.98 GiB`). Note that `io_uring` fell back to `pread + O_DIRECT` inside the sandboxed test environment.
