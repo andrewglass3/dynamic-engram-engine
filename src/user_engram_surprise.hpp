@@ -191,7 +191,8 @@ inline bool passes_declarative_prefilter(const std::string &raw_user_text,
         "can", "could", "tell", "give", "show", "help", "ok"
     };
     static const std::unordered_set<std::string> TASK_VERBS = {
-        "write", "find", "fix", "debug", "explain", "create", "generate", "implement", "refactor",
+        "write", "find", "fix", "debug", "explain", "describe", "outline", "define", "discuss",
+        "create", "generate", "implement", "refactor",
         "translate", "summarize", "list", "compare", "calculate", "solve", "convert", "rewrite",
         "check", "review", "test", "run", "build", "make", "napisz", "wyjasnij", "wyja\xC5\x9Bnij",
         "przetlumacz", "przet\xC5\x82umacz", "znajdz", "znajd\xC5\xBA", "popraw", "zrob", "zr\xC3\xB3" "b", "policz"

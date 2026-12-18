@@ -36,6 +36,7 @@ inline std::size_t ggml_row_bytes(uint32_t ggml_type, int K) noexcept {
     switch (ggml_type) {
         case 0:  return static_cast<std::size_t>(K) * 4ULL;
         case 1:  return static_cast<std::size_t>(K) * 2ULL;
+        case 2:  return static_cast<std::size_t>(K / 32)  * 18ULL;
         case 7:  return static_cast<std::size_t>(K / 32)  * Q5_1_BLOCK_BYTES;
         case 8:  return static_cast<std::size_t>(K / 32)  * Q8_0_BLOCK_BYTES;
         case 12: return static_cast<std::size_t>(K / 256) * Q4_K_BLOCK_BYTES;
@@ -1142,6 +1143,7 @@ inline void vec_dot_q5_k_avx2_batch(
 }
 
 inline void gemv_ggml_avx2(const uint8_t *w_base, uint32_t ggml_type, const float *x, float *y, int M, int K, int num_threads) {
+    if (ggml_type == 2)  { gemm_q4_0_vnni_batch(w_base, &x, 1, &y, M, K, num_threads); return; }
     if (ggml_type == 14) { gemv_q6_k_vnni(w_base, x, y, M, K, num_threads); return; }
     const std::size_t row_bytes = ggml_row_bytes(ggml_type, K);
     #pragma omp parallel for schedule(static) num_threads(num_threads)

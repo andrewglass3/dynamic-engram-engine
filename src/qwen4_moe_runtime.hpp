@@ -226,7 +226,7 @@ struct Qwen4MoeRuntime {
     bool use_1bit_lm_head = true;
     bool use_fr_spec_draft = true;
     bool use_latin_vocab = true;
-    int sieve_k_cand = 4096;
+    int sieve_k_cand = 1024;
     std::vector<int32_t> active_vocab_ids;
     std::vector<int32_t> draft_vocab_ids;
 
@@ -519,8 +519,10 @@ struct Qwen4MoeRuntime {
                 ple_conv_state_snap[s].resize(ple_conv_state.size());
             }
         }
-        if (batch_logits[0].size() != static_cast<std::size_t>(vocab_size)) {
-            for (int b = 0; b < MAX_VB + 2; ++b) batch_logits[b].resize(static_cast<std::size_t>(vocab_size));
+        for (int b = 0; b < MAX_VB + 2; ++b) {
+            if (batch_logits[b].size() != static_cast<std::size_t>(vocab_size)) {
+                batch_logits[b].resize(static_cast<std::size_t>(vocab_size));
+            }
         }
     }
 
@@ -666,17 +668,13 @@ struct Qwen4MoeRuntime {
             if (L.is_ple) {
                 const auto &pk = gguf.get_tensor(p + "ple_key.weight");
                 const auto &pv = gguf.get_tensor(p + "ple_value.weight");
-                // Re-quantize BF16 ple_key/ple_value -> Q8_0 once at load (22 MiB total, 1 ms, Cos = 0.9999!)
-                std::vector<float> tmp_k(static_cast<std::size_t>(HC_DIM) * D_MODEL);
-                std::vector<float> tmp_v(static_cast<std::size_t>(D_MODEL) * D_MODEL);
-                const std::size_t pkrb = ggml_row_bytes(pk.type, D_MODEL);
-                const std::size_t pvrb = ggml_row_bytes(pv.type, D_MODEL);
+                // Re-quantize BF16 ple_key/ple_value -> Q4_0 VNNI once at load (11.25 MiB vs 21.25 MiB Q8_0; Exp #12B: -40% ple ms/t, 0 loops, 3/3 stiga)
                 const uint8_t *pkp = gguf.tensor_ptr(p + "ple_key.weight");
                 const uint8_t *pvp = gguf.tensor_ptr(p + "ple_value.weight");
-                for (int r = 0; r < HC_DIM; ++r) dequant_row_ggml(pkp + static_cast<std::size_t>(r) * pkrb, pk.type, tmp_k.data() + static_cast<std::size_t>(r) * D_MODEL, D_MODEL);
-                for (int r = 0; r < D_MODEL; ++r) dequant_row_ggml(pvp + static_cast<std::size_t>(r) * pvrb, pv.type, tmp_v.data() + static_cast<std::size_t>(r) * D_MODEL, D_MODEL);
-                quantize_f32_mat_to_q8_0(tmp_k.data(), HC_DIM, D_MODEL, L.ple_key_ram);   L.t_ple_key = 8;
-                quantize_f32_mat_to_q8_0(tmp_v.data(), D_MODEL, D_MODEL, L.ple_value_ram); L.t_ple_value = 8;
+                L.ple_key_ram.resize(static_cast<std::size_t>(HC_DIM) * ggml_row_bytes(2, D_MODEL));
+                L.ple_value_ram.resize(static_cast<std::size_t>(D_MODEL) * ggml_row_bytes(2, D_MODEL));
+                convert_ggml_mat_to_q4_0(pkp, pk.type, HC_DIM, D_MODEL, L.ple_key_ram.data(), num_threads);   L.t_ple_key = 2;
+                convert_ggml_mat_to_q4_0(pvp, pv.type, D_MODEL, D_MODEL, L.ple_value_ram.data(), num_threads); L.t_ple_value = 2;
 
                 L.ple_norm_key.resize(HC_DIM);   std::memcpy(L.ple_norm_key.data(),   gguf.tensor_ptr(p + "ple_norm_key.weight"),   HC_DIM * sizeof(float));
                 L.ple_norm_query.resize(HC_DIM); std::memcpy(L.ple_norm_query.data(), gguf.tensor_ptr(p + "ple_norm_query.weight"), HC_DIM * sizeof(float));
@@ -3155,6 +3153,9 @@ struct Qwen4MoeRuntime {
         qwen4_hc_mix(h_ptr, hc_head_norm.data(), nullptr, 0,
                      hc_head_down_ram.data(), t_hc_hd, hc_head_up_ram.data(), t_hc_hu,
                      nullptr, 0, D_MODEL, HC_MULT, HC_LR, rms_eps, mx, nullptr, num_threads);
+        if (batch_logits[0].size() != static_cast<std::size_t>(vocab_size)) {
+            batch_logits[0].resize(static_cast<std::size_t>(vocab_size));
+        }
         float *lp = batch_logits[0].data();
         if (use_1bit_lm_head && lm_1bit_sieve.loaded) {
             if (output_type == 8) {

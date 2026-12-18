@@ -214,7 +214,7 @@ struct FullRank1BitLmSieve {
 
     // Two-Stage Full-Rank 1-Bit Sieve -> Exact Q6_K VNNI Top-K Verification!
     void forward_q6k_1bit_sieve(
-        const uint8_t *w_q6k, const float *x, float *logits_out, int num_threads, int k_cand = 4096) {
+        const uint8_t *w_q6k, const float *x, float *logits_out, int num_threads, int k_cand = 1024) {
         assert(loaded);
         // Stage 1: Full-Rank 2048-dim 1-Bit FWHT-256 scan (~2.2 ms for 140,455 tokens!)
         compute_coarse_scores(x, coarse_scores.data(), num_threads);
@@ -274,7 +274,7 @@ struct FullRank1BitLmSieve {
 
     // Two-Stage Full-Rank 1-Bit Sieve -> Exact Q8_0 AVX2 Top-K Verification (for Qwen4 Q8_0 output.weight!)
     void forward_q8_0_1bit_sieve(
-        const uint8_t *w_q8, const float *x, float *logits_out, int num_threads, int k_cand = 4096) {
+        const uint8_t *w_q8, const float *x, float *logits_out, int num_threads, int k_cand = 1024) {
         assert(loaded);
         compute_coarse_scores(x, coarse_scores.data(), num_threads);
 
@@ -397,7 +397,7 @@ struct FullRank1BitLmSieve {
     // Batched Full-Rank 1-Bit Sieve -> Exact Q8_0 Top-K Verification (reads 1-bit sieve ONCE for all B <= 8 tokens!)
     void forward_q8_0_1bit_sieve_batch(
         const uint8_t *w_q8, const float * const *xs, int B,
-        float * const *logits_outs, int num_threads, int k_cand = 4096) {
+        float * const *logits_outs, int num_threads, int k_cand = 1024) {
         assert(loaded && B >= 1 && B <= 8);
         if (B == 1) {
             forward_q8_0_1bit_sieve(w_q8, xs[0], logits_outs[0], num_threads, k_cand);

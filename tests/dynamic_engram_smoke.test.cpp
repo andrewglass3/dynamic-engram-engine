@@ -566,6 +566,7 @@ int main() {
         assert(!passes_declarative_prefilter("Jaki olej silnikowy do ST 3256 P?", sg.cfg));
         assert(!passes_declarative_prefilter("/notes", sg.cfg));
         assert(!passes_declarative_prefilter("Moje haslo do routera 192.168.1.1 to Tajne9999.", sg.cfg));
+        assert(!passes_declarative_prefilter("Describe how virtual memory, page tables, and the TLB work together in a modern x86-64 operating system.", sg.cfg));
 
         const std::string f1 = "Kociol Viessmann Vitodens 200-W ma cisnienie robocze 1.8 bar i zawor bezpieczenstwa 3.0 bar.";
         // Below NLL surprise threshold -> rejected
