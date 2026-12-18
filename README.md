@@ -56,6 +56,12 @@ flowchart LR
 
 Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BENCHMARK.md).
 
+## Interactive CLI
+
+<p align="center">
+  <img src="assets/cli-demo.png" alt="Qwen4-57B interactive CLI running on Intel N100 in SAM-Only mode with io_uring O_DIRECT" width="680" />
+</p>
+
 ## Requirements
 
 - **OS:** Linux (`x86_64`)
@@ -116,7 +122,7 @@ export MODEL_DIR=/path/to/Qwen4-35B-A3B
 - `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
 - `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
 - `ui/` — Launch scripts (`chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
-- `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview).
+- `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview) and live CLI screenshot (`cli-demo.png`).
 - `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
 
 ## Known Limitations
