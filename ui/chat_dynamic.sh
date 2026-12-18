@@ -41,16 +41,21 @@ CACHE_FILE="${CACHE_FILE:-${MODEL_GGUF}.tiered_v2.n100cache}"
 CLI_BIN="${ROOT_DIR}/build/dynamic_engram_cli"
 
 if [[ ! -x "${CLI_BIN}" ]]; then
-  echo "Error: ${CLI_BIN} not found. Build first with: cmake -S . -B build && cmake --build build -j4" >&2
+  echo "Error: ${CLI_BIN} not found. Run ./ui/setup_and_build.sh first." >&2
   exit 1
 fi
-for req in "${MODEL_GGUF}" "${ENGRAM_FILE}" "${CACHE_FILE}"; do
+for req in "${MODEL_GGUF}" "${ENGRAM_FILE}"; do
   if [[ ! -f "${req}" ]]; then
     echo "Error: missing required model file: ${req}" >&2
-    echo "Set MODEL_DIR, or override MODEL_GGUF / ENGRAM_FILE / CACHE_FILE." >&2
+    echo "Set MODEL_DIR=/path/to/Qwen4-35B-A3B, or override MODEL_GGUF / ENGRAM_FILE / CACHE_FILE." >&2
     exit 1
   fi
 done
+if [[ ! -f "${CACHE_FILE}" ]]; then
+  echo "Error: missing tiered v2 cache file: ${CACHE_FILE}" >&2
+  echo "Build it once with: ./ui/build_cache.sh" >&2
+  exit 1
+fi
 
 exec "${CLI_BIN}" \
   "${MODEL_GGUF}" \
