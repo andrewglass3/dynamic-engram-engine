@@ -1,8 +1,18 @@
 # dynamic-engram-engine
 
-Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge base for low-TDP edge CPUs (developed and benchmarked on a **GMKtec NucBox G3** with **Intel N100**, 4 Gracemont cores, 1× DDR4-3200 16 GB RAM, Intel UHD Xe-LP iGPU, NVMe, **0 MiB process swap**).
+Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge base for low-TDP edge CPUs — developed and benchmarked on a **GMKtec NucBox G3** (**Intel N100**, 4 Gracemont cores, 1× DDR4-3200 16 GB RAM, Intel UHD Xe-LP iGPU, NVMe, **0 MiB process swap**).
 
-It runs **Qwen4-35B-A3B (57B total with 20.5B Engram)** entirely offline using exact `K=8` MoE routing, a **writable NVMe Dynamic User-Engram layer (`.engram_delta`)**, precompiled **10L QSA INT8 KV** splices (`.qsa_kv`), **160-byte MoE router fingerprints** (`.moe_fp`), and **SAM-First** speculative suffix verification (`--sam-only`, skipping the ~528 MiB MTP `blk.40` drafter when desired).
+It executes **Qwen4-35B-A3B (57B total with 20.5B static Engram)** entirely offline using exact `K=8` MoE routing, custom AVX2/AVX-VNNI/F16C kernels, and a persistent NVMe-backed memory layer without external ML frameworks or separate embedding models.
+
+## Key Features
+
+- **100% offline & zero external dependencies:** Pure C++20 with OpenMP, pthreads, and optional Vulkan iGPU prefill (`dlopen`).
+- **Hybrid 57B MoE + Engram runtime:** 30-layer Gated DeltaNet (`FP16` state), 10-layer QSA (`INT8` KV cache), 256 routed experts (`K=8` exact, `144–152/256` pinned in RAM, cold experts streamed via `io_uring` / `pread` + `O_DIRECT`), and 20.5B static Engram table.
+- **Dynamic User-Engram (`.engram_delta`):** `O(1)` RAM streaming document ingest (`.txt`, `.md`, `.pdf`, `.docx`, `.odt`, `.epub`, `.csv`) with L2-normalized Layer-1 PLE blending (`gate <= 0.30`).
+- **QSA KV Splicing (`.qsa_kv`):** Precompiled 10-layer QSA INT8 KV blocks with RoPE-rebased multi-chunk stitching (`[#2][#1][Q]` ordering).
+- **160-byte MoE Router Fingerprints (`.moe_fp`):** Zero-model semantic & cross-lingual fallback routing built from `L12..L31` Top-8 router histograms with optional mean-centering (`bg_mean`).
+- **SAM-First Speculation (`--sam-only`):** Cross-session and document-seeded suffix automaton verification (`B=3..6`), skipping the ~528 MiB MTP `blk.40` drafter when desired.
+- **Surprise Gate:** Passive auto-learning of high-NLL declarative facts with imperative-task and secret/PII prefiltering.
 
 ## Key Measured Results (Intel N100)
 
@@ -18,9 +28,15 @@ It runs **Qwen4-35B-A3B (57B total with 20.5B Engram)** entirely offline using e
 
 Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BENCHMARK.md).
 
-## Build & Test
+## Requirements
 
-Requires a C++20 compiler with `-march=gracemont` (GCC 12+ / Clang 16+), CMake 3.20+, OpenMP, and pthreads.
+- **OS:** Linux (`x86_64`)
+- **CPU:** `AVX2`, `FMA3`, `AVX-VNNI`, `F16C` (`CMakeLists.txt` compiles with `-march=gracemont`)
+- **RAM:** 16 GB recommended (~6.5–7.5 GiB `VmRSS` depending on `--hot-experts` and MTP/SAM mode)
+- **Toolchain:** C++20 compiler (GCC 12+ or Clang 16+), CMake 3.20+, OpenMP, pthreads
+- **Optional:** Intel Vulkan driver (for iGPU DP4A prefill; disable with `--no-igpu`), `pdftotext` / `tesseract` (for PDF ingest)
+
+## Build & Test
 
 ```bash
 cmake -S . -B build
@@ -30,32 +46,56 @@ ctest --test-dir build --output-on-failure
 
 ## Usage
 
-`ui/chat_dynamic.sh` defaults to `4T_PASSIVE`, `--sam-only`, `--hot-experts 152`, `--moe-top-p 1.00` (exact `K=8`), `--no-think`, and `--repeat-penalty 1.05`. Model weights (`.gguf`), the static Engram table, and the tiered v2 `.n100cache` file are not included in this repository.
+Model weights (`.gguf`), the static Engram table, and the tiered v2 `.n100cache` file are **not** included in this repository. Point `ui/chat_dynamic.sh` at your local files using `MODEL_DIR` or explicit overrides (`MODEL_GGUF`, `ENGRAM_FILE`, `CACHE_FILE`):
+
+```bash
+export MODEL_DIR=/path/to/Qwen4-35B-A3B
+```
+
+`ui/chat_dynamic.sh` defaults to `4T_PASSIVE`, `--sam-only`, `--hot-experts 152`, `--moe-top-p 1.00` (exact `K=8`), `--no-think`, and `--repeat-penalty 1.05`.
 
 ### Interactive chat
 ```bash
 ./ui/chat_dynamic.sh --chat
 ```
 
-### Interactive chat with a user engram directory
+### Interactive chat with a user engram library (`~/engrams`)
 ```bash
 ./ui/start_engram_cli.sh
 ```
 
 ### Stream-ingest a document (`.txt` / `.pdf`) into `.engram_delta`
 ```bash
-./ui/chat_dynamic.sh --ingest /path/to/manual.pdf --save-engram ~/engrams/manual.engram_delta --ingest-overlap 48
-```
-
-### Chat with a single `.engram_delta`
-```bash
-./ui/chat_dynamic.sh --user-engram ~/engrams/manual.engram_delta --chat
+./ui/chat_dynamic.sh \
+  --ingest /path/to/manual.pdf \
+  --save-engram ~/engrams/manual.engram_delta \
+  --ingest-overlap 48
 ```
 
 ### Pure autoregressive baseline (`PURE_AR`)
 ```bash
 ./ui/chat_dynamic.sh --no-mtp --no-suffix --chat
 ```
+
+### Direct CLI options
+```bash
+./build/dynamic_engram_cli --help
+```
+
+## Repository Layout
+
+- `src/` — Header-only C++20 runtime, SIMD/VNNI kernels, Vulkan DP4A prefill runner, GGUF tokenizer, and Dynamic User-Engram / QSA / SAM / MoE-FP modules.
+- `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
+- `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
+- `ui/` — Launch scripts (`chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
+- `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
+
+## Known Limitations
+
+- **Single-stream edge focus:** Designed for single-user interactive inference on constrained RAM, not multi-tenant serving or continuous batching.
+- **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N); older CPUs without AVX-VNNI are not supported.
+- **Sustained thermals:** Continuous multi-minute decode exceeds `72°C` on compact N100 cooling and induces EC/DPTF frequency cycling.
+- **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 
 ## License
 

@@ -626,8 +626,8 @@ int main() {
 
     // 16. v0.6 Zero-Prefill QSA KV-Splice: companion .qsa_kv append/load, model-version guard & chunk metadata
     {
-        assert(qsa_kv_companion_path("/home/marcin/engrams/stiga_3256p.engram_delta") ==
-               "/home/marcin/engrams/stiga_3256p.qsa_kv");
+        assert(qsa_kv_companion_path("/tmp/engrams/stiga_3256p.engram_delta") ==
+               "/tmp/engrams/stiga_3256p.qsa_kv");
         const std::string qsa_test_path = lib_dir + "/test_splice.qsa_kv";
         constexpr uint32_t TEST_VOCAB = 248320U;
         constexpr uint32_t TEST_GQA   = 10U;
@@ -714,8 +714,8 @@ int main() {
 
     // 18. v0.8 MoE Router Fingerprinting (.moe_fp 160B signatures + semantic fallback routing)
     {
-        assert(moe_fp_companion_path("/home/marcin/engrams/stiga_3256p.engram_delta") ==
-               "/home/marcin/engrams/stiga_3256p.moe_fp");
+        assert(moe_fp_companion_path("/tmp/engrams/stiga_3256p.engram_delta") ==
+               "/tmp/engrams/stiga_3256p.moe_fp");
         std::array<std::array<uint32_t, 256>, 40> hits_mech{}, hits_query_mech{}, hits_query_other{};
         for (int l = MOE_FP_L_LO; l <= MOE_FP_L_HI; ++l) {
             for (int e = 10; e < 18; ++e) hits_mech[static_cast<std::size_t>(l)][static_cast<std::size_t>(e)] = 20;

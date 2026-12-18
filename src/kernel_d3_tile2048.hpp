@@ -17,7 +17,7 @@
 namespace n100 {
 
 // ============================================================================
-// Ścieżka 2: Exact 2048-Weight D3 Tile Format (Target ~1.20 bpw @ ~82% zeros)
+// Path 2: Exact 2048-Weight D3 Tile Format (Target ~1.20 bpw @ ~82% zeros)
 //
 // Layout of each 2048-weight tile (1 row of K=2048):
 //   - 256 B presence mask (32 x uint64_t, exact 1.000 bpw)

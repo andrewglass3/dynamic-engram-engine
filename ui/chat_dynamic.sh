@@ -34,10 +34,28 @@ else
   [[ ${has_pres} -eq 0 ]] && SAMPLING_ARGS+=(--presence-penalty 0.0)
 fi
 
-exec "${ROOT_DIR}/build/dynamic_engram_cli" \
-  ~/modele/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
-  --engram ~/modele/Qwen4-35B-A3B/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file \
-  --cache ~/modele/Qwen4-35B-A3B/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache \
+MODEL_DIR="${MODEL_DIR:-${HOME}/modele/Qwen4-35B-A3B}"
+MODEL_GGUF="${MODEL_GGUF:-${MODEL_DIR}/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf}"
+ENGRAM_FILE="${ENGRAM_FILE:-${MODEL_DIR}/engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file}"
+CACHE_FILE="${CACHE_FILE:-${MODEL_GGUF}.tiered_v2.n100cache}"
+CLI_BIN="${ROOT_DIR}/build/dynamic_engram_cli"
+
+if [[ ! -x "${CLI_BIN}" ]]; then
+  echo "Error: ${CLI_BIN} not found. Build first with: cmake -S . -B build && cmake --build build -j4" >&2
+  exit 1
+fi
+for req in "${MODEL_GGUF}" "${ENGRAM_FILE}" "${CACHE_FILE}"; do
+  if [[ ! -f "${req}" ]]; then
+    echo "Error: missing required model file: ${req}" >&2
+    echo "Set MODEL_DIR, or override MODEL_GGUF / ENGRAM_FILE / CACHE_FILE." >&2
+    exit 1
+  fi
+done
+
+exec "${CLI_BIN}" \
+  "${MODEL_GGUF}" \
+  --engram "${ENGRAM_FILE}" \
+  --cache "${CACHE_FILE}" \
   --threads 4 \
   --sam-only \
   --hot-experts 152 \
