@@ -1,10 +1,13 @@
 # Build artifacts
 build/
+build-*/
+cmake-build-*/
 *.o
 *.a
 *.so
+*.out
 
-# Model weights, caches, and dynamic user memory dumps
+# Model weights, caches, session states, and dynamic user memory dumps
 *.gguf
 *.gguf_file
 *.n100cache
@@ -14,12 +17,29 @@ build/
 *.qsa_kv
 *.moe_fp
 *.profile
+cross_session_sam.bin
+*.bin
 
-# Temporary / IDE / Python artifacts
+# Archives & crash dumps
+*.tar.gz
+core
+core.*
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+
+# Temporary / IDE / Python / agent artifacts
 *.tmp
 *.log
+*.swp
 __pycache__/
 *.pyc
 .context/
+.worktrees/
+artifacts/
 .vscode/
+.idea/
 .DS_Store
