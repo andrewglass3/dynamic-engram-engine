@@ -8,35 +8,29 @@ The macOS port uses native **ARM64 NEON** (`vdotq_s32`, `vqtbl1q_u8`, hardware `
 
 ## One-Command Quickstart (Recommended)
 
-After cloning the repo, run the unified launcher:
+After cloning the repo, run:
 
 ```bash
-./start_ai.sh
+./ui/macos_quickstart.sh
 ```
 
-This single interactive launcher:
-1. Lets you pick your model variant (highlighting any already installed), and automatically runs [macos_quickstart.sh](ui/macos_quickstart.sh) to install prerequisites (`Xcode CLT`, `Homebrew`, `cmake`, `libomp`, `hf`), compile, download weights, and build the one-time `~10 GB` tiered v2 cache
-2. Asks how you want to run the model:
-   - **1) Terminal chat only** — full interactive CLI (`/ingest`, `/remember`, `/engrams`, `/save-state`)
-   - **2) VS Code API server only** — starts `http://127.0.0.1:8080/v1` for Continue / Cline / Roo Code
-   - **3) Both (Terminal chat + VS Code)** — loads the model **once** in RAM as the local API server and attaches a streaming terminal chat client to it (shutting the server down cleanly when you quit)
+This single script automatically:
+1. Installs **Xcode Command Line Tools** (and accepts the Xcode license if full Xcode is active), installs **Homebrew** if missing, installs `cmake` + `libomp` via Homebrew, and installs the **Hugging Face CLI (`hf`)** for fast parallel/resumable downloads
+2. Compiles `dynamic-engram-engine` and runs the smoke test suite
+3. Downloads **Qwen4-35B-A3B Uncensored** (`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`, `AD-Q4_K_M`, ~38.6 GB) + the **20.5B Engram** (`unsloth/Qwen4-35B-A3B-GGUF`, `Q8_0`, ~21.8 GB) into this repo's `models/gguf/` and `models/engram/` folders (both gitignored for weights/caches; downloads are resumable)
+4. Builds the one-time `~10 GB` tiered v2 cache
+5. Launches interactive chat auto-tuned for your Mac (e.g., `--threads 8 --hot-experts 256` on a 32 GB / 64 GB **M1 Max**)
 
-Useful flags (or run `./ui/macos_quickstart.sh` directly):
+Useful flags:
 ```bash
-# Jump straight into Uncensored Q4 shared by both Terminal chat & VS Code
-./start_ai.sh --model uncensored --mode both
-
-# Start VS Code API server only on a custom port
-./start_ai.sh --model uncensored --mode vscode --port 8080
-
 # Download & run the higher-precision Q8_0 Uncensored model (~60 GB GGUF)
-./start_ai.sh --model uncensored-q8
+./ui/macos_quickstart.sh --model uncensored-q8
 
 # Download the official unsloth UD-Q4_K_M model instead of Uncensored
-./start_ai.sh --model official
+./ui/macos_quickstart.sh --model official
 
 # Store/use models in a different directory
-./start_ai.sh --model-dir "/path/to/models"
+./ui/macos_quickstart.sh --model-dir "/path/to/models"
 
 # Setup + cache build only (don't launch chat yet), including PDF/OCR tools
 ./ui/macos_quickstart.sh --with-pdf --no-chat
@@ -145,45 +139,6 @@ This runs 64-token SmoothQuant calibration and packs the `~10 GB` `.tiered_v2.n1
 ```bash
 ./ui/start_engram_cli.sh --no-igpu
 ```
-
-### Use inside VS Code (Built-in OpenAI-Compatible API Server)
-
-Run `./start_ai.sh` and choose mode **2** (VS Code only) or **3** (Shared Terminal chat + VS Code, 1 model in RAM), or start the server directly:
-
-```bash
-./ui/serve_openai.sh --model uncensored
-```
-
-It listens on `http://127.0.0.1:8080/v1` (override with `PORT=<N>` or `--port <N>`). No real API key or cloud account is required — the local server ignores authentication headers (use `local` as a placeholder key).
-
-- **Continue (`Continue.continue`)** — recommended extension for **chat, inline code edits (`Cmd+I`), and optional tab autocomplete**. Put this in `~/.continue/config.yaml` (no Continue sign-in required):
-  ```yaml
-  name: Main Config
-  version: 1.0.0
-  schema: v1
-  models:
-    - name: Qwen4-35B-A3B (Local Engram)
-      provider: openai
-      model: qwen4-35b-a3b
-      apiBase: http://127.0.0.1:8080/v1
-      apiKey: local
-      defaultCompletionOptions:
-        contextLength: 16384
-        maxTokens: 1024
-      requestOptions:
-        timeout: 300000
-      roles:
-        - chat
-        - edit
-        - apply
-        # Uncomment below to enable tab autocomplete (note: background
-        # autocomplete requests queue on the single-stream server and can
-        # briefly delay chat replies while typing):
-        # - autocomplete
-  ```
-  > **Important for Continue:** Switch Continue's dropdown from **Agent** mode to **Chat** mode (or use inline **Edit** `Cmd+I`). Agent mode requires OpenAI `tool_calls` JSON responses, which this lightweight server does not emit yet.
-
-- **Cline (`saoudrizwan.claude-dev`) / Roo Code (`RooVeterinaryInc.roo-cline`):** Set **API Provider** = `OpenAI Compatible`, **Base URL** = `http://127.0.0.1:8080/v1`, **API Key** = `local`, and **Model ID** = `qwen4-35b-a3b`.
 
 ---
 

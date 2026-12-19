@@ -110,49 +110,11 @@ export MODEL_DIR=/path/to/Qwen4-35B-A3B
 ```
 This creates `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf.tiered_v2.n100cache` (a few minutes on an N100).
 
-### 5. Start chatting (or launch with VS Code)
-Use the unified interactive launcher to choose **Terminal chat only**, **VS Code API server only**, or **Both (1 shared model in RAM)**:
-```bash
-./start_ai.sh
-```
-Or launch the terminal CLI directly with your User-Engram library (`~/engrams`):
+### 5. Start chatting
 ```bash
 ./ui/start_engram_cli.sh
 ```
 *(Add `export MODEL_DIR=/path/to/Qwen4-35B-A3B` to your `~/.bashrc` if you don't want to set it in every terminal. You can also override `MODEL_GGUF`, `ENGRAM_FILE`, and `CACHE_FILE` individually.)*
-
-### 6. Connect to VS Code (optional — built-in OpenAI-compatible API)
-Choose option **2** (VS Code only) or **3** (Shared Terminal chat + VS Code, 1 model in RAM) in `./start_ai.sh`, or start the built-in local OpenAI-compatible HTTP server directly:
-```bash
-./ui/serve_openai.sh
-```
-It listens on `http://127.0.0.1:8080/v1` (override with `PORT=<N>` or `--port <N>`). No real API key or cloud account is required — the local server ignores authentication headers (use `local` as a placeholder key).
-
-- **Continue (`Continue.continue`)** — recommended extension for **chat, inline code edits (`Cmd+I` / `Ctrl+I`), and optional tab autocomplete**. Put this in `~/.continue/config.yaml` (no Continue sign-in required):
-  ```yaml
-  name: Main Config
-  version: 1.0.0
-  schema: v1
-  models:
-    - name: Qwen4-35B-A3B (Local Engram)
-      provider: openai
-      model: qwen4-35b-a3b
-      apiBase: http://127.0.0.1:8080/v1
-      apiKey: local
-      defaultCompletionOptions:
-        contextLength: 16384
-        maxTokens: 1024
-      requestOptions:
-        timeout: 300000
-      roles:
-        - chat
-        - edit
-        - apply
-        # Uncomment below for tab autocomplete (queues on single-stream server):
-        # - autocomplete
-  ```
-  > **Note:** Use Continue's **Chat** or **Edit** mode rather than **Agent** mode (Agent mode expects OpenAI `tool_calls` responses, which this lightweight server does not emit yet).
-- **Cline (`saoudrizwan.claude-dev`) / Roo Code (`RooVeterinaryInc.roo-cline`):** Choose **OpenAI Compatible**, set **Base URL** to `http://127.0.0.1:8080/v1`, **API Key** to `local`, and **Model ID** to `qwen4-35b-a3b`.
 
 ## Usage & Manual Commands
 
@@ -203,7 +165,7 @@ ctest --test-dir build --output-on-failure
 - `src/` — Header-only C++20 runtime, SIMD/VNNI kernels, Vulkan DP4A prefill runner, GGUF tokenizer, and Dynamic User-Engram / QSA / SAM / MoE-FP modules.
 - `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
 - `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
-- `ui/` — Helper and launch scripts (`setup_and_build.sh`, `build_cache.sh`, `chat_dynamic.sh`, `start_engram_cli.sh`, `serve_openai.sh`, `macos_quickstart.sh`) and icon.
+- `ui/` — Helper and launch scripts (`setup_and_build.sh`, `build_cache.sh`, `chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
 - `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview) and live CLI screenshot (`cli-demo.png`).
 - `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
 
